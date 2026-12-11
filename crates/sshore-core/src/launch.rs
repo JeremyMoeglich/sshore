@@ -13,14 +13,27 @@ use crate::settings::Settings;
 
 /// Opens a new terminal window running `sshore connect [--handover <token>] <alias>`.
 pub fn open_in_terminal(alias: &str, handover: Option<&Token>, settings: &Settings) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|err| format!("cannot find sshore's own executable: {err}"))?;
-    let mut cmd: Vec<OsString> = vec![exe.into(), "connect".into()];
+    let mut cmd: Vec<OsString> = vec![own_executable()?.into(), "connect".into()];
     if let Some(token) = handover {
         cmd.extend(["--handover".into(), token.to_string().as_str().into()]);
     }
     cmd.push(alias.into());
     let mut command = terminal_command(&cmd, settings)?;
     spawn_detached(&mut command)
+}
+
+/// The path of sshore's executable for the terminal to run. When an update (or a rebuild)
+/// replaced the file while sshore runs, Linux reports the running one as `<path> (deleted)`;
+/// the new one at `<path>` is used then.
+fn own_executable() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|err| format!("cannot find sshore's own executable: {err}"))?;
+    if !exe.exists()
+        && let Some(path) = exe.to_str().and_then(|path| path.strip_suffix(" (deleted)")).map(PathBuf::from)
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    Ok(exe)
 }
 
 /// Opens `file` in the editor from the settings, or the system's default application for it.

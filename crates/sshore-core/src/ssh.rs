@@ -80,11 +80,18 @@ impl Auth {
 /// With a KeePass database linked, ssh asks sshore for passwords (see [`askpass`]), using the
 /// ones the app handed over with `handover`, if any.
 ///
+/// Terminals with their own terminfo entry (`xterm-ghostty`, `xterm-kitty`, ...) are announced
+/// to the server as `xterm-256color`, which servers know; the terminals' own shell integrations
+/// do the same for an `ssh` typed in them, but sshore starts ssh directly.
+///
 /// When ssh itself fails (exit code 255: unreachable host, failed authentication, ...), waits for
 /// Enter first, so the error stays readable in terminals that close when their command exits.
 pub fn connect(alias: &str, handover: Option<&str>) -> i32 {
     let mut command = Command::new("ssh");
     command.arg("--").arg(alias);
+    if std::env::var("TERM").is_ok_and(|term| unknown_to_servers(&term)) {
+        command.env("TERM", "xterm-256color");
+    }
     let _session = (handover.is_some() || Settings::load().store.is_some()).then(|| askpass::prepare(&mut command, alias, handover)).flatten();
     outlive_ssh();
     let terminal = TerminalMode::save();
@@ -103,6 +110,12 @@ pub fn connect(alias: &str, handover: Option<&str>) -> i32 {
         let _ = std::io::stdin().read_line(&mut String::new());
     }
     code
+}
+
+/// `TERM` values of terminals whose terminfo entry servers rarely have installed; without it,
+/// `clear`, `less`, editors and line editing misbehave or refuse to run.
+fn unknown_to_servers(term: &str) -> bool {
+    matches!(term, "xterm-ghostty" | "xterm-kitty" | "wezterm" | "alacritty" | "foot" | "foot-extra" | "contour" | "rio")
 }
 
 /// Keeps this process alive through the signals that end the session (the terminal closing,
