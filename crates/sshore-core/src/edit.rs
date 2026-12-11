@@ -291,10 +291,47 @@ pub fn save_host(file: &ConfigFile, block: Option<&Block>, original: &HostEdit, 
 /// Moves `original`'s host from its `block` in `source` to `target`, saved as `edit`: its lines go
 /// along as they are, except what was edited. Returns the new source, the new target and the
 /// line of the host's `Host` line in it.
-pub fn move_host(source: &ConfigFile, block: &Block, original: &HostEdit, edit: &HostEdit, target: &ConfigFile) -> (ConfigFile, ConfigFile, usize) {
+pub fn move_host(
+    source: &ConfigFile,
+    block: &Block,
+    original: &HostEdit,
+    edit: &HostEdit,
+    target: &ConfigFile,
+) -> Result<(ConfigFile, ConfigFile, usize), String> {
+    separable(source, block, original, edit)?;
     let lines = edit.block_lines(original, Some((source, block)), true);
     let (target, header) = insert(target, lines, edit);
-    (remove_host(source, block, &original.alias), target, header)
+    Ok((remove_host(source, block, &original.alias), target, header))
+}
+
+/// Gives `original`'s host, which shares its `block` with other patterns, a block of its own
+/// right above, saved as `edit`; the shared block keeps the others. What applies to each host
+/// stays the same, except what was edited. Returns the new file and the line of the host's own
+/// `Host` line.
+pub fn split_host(file: &ConfigFile, block: &Block, original: &HostEdit, edit: &HostEdit) -> Result<(ConfigFile, usize), String> {
+    separable(file, block, original, edit)?;
+    let copy = edit.block_lines(original, Some((file, block)), true);
+    let mut lines = remove_host(file, block, &original.alias).lines().to_vec();
+    let at = host_range(file, block).start;
+    let header = at + copy.iter().position(is_header).unwrap_or(0);
+    let len = copy.len();
+    lines.splice(at..at, copy);
+    lines.insert(at + len, Line::parse(""));
+    Ok((ConfigFile::from_lines(lines), header))
+}
+
+/// Whether the host can leave its block: the patterns staying behind must not match it, or their
+/// settings would still apply to it.
+fn separable(file: &ConfigFile, block: &Block, original: &HostEdit, edit: &HostEdit) -> Result<(), String> {
+    let rest: Vec<String> = block.host_patterns(file).unwrap_or_default().iter().filter(|pattern| **pattern != original.alias).cloned().collect();
+    if !rest.is_empty() && host_matches(edit.alias.trim(), &rest) {
+        return Err(format!(
+            "The rest of its Host line ({}) also matches {}, so those settings would still apply to it; edit the file to separate them.",
+            rest.join(" "),
+            edit.alias.trim()
+        ));
+    }
+    Ok(())
 }
 
 /// `file` without `alias`: its block goes, or, when the block also names other hosts, its
@@ -309,7 +346,15 @@ pub fn remove_host(file: &ConfigFile, block: &Block, alias: &str) -> ConfigFile 
         lines[block.header()] = Line::parse(&format!("{}{keyword} {}", indentation(header.text()), rest.join(" ")));
         return ConfigFile::from_lines(lines);
     }
-    let range = host_range(file, block);
+    remove_range(lines, host_range(file, block))
+}
+
+/// `file` without `block`: its description, header and lines.
+pub fn remove_block(file: &ConfigFile, block: &Block) -> ConfigFile {
+    remove_range(file.lines().to_vec(), host_range(file, block))
+}
+
+fn remove_range(mut lines: Vec<Line>, range: Range<usize>) -> ConfigFile {
     let at = range.start;
     lines.drain(range);
     // one blank line was on each side
@@ -390,6 +435,81 @@ fn insert(file: &ConfigFile, new: Vec<Line>, edit: &HostEdit) -> (ConfigFile, us
     }
     lines.splice(at..at, insert);
     (ConfigFile::from_lines(lines), header)
+}
+
+/// A block, or a file's lines before its first block, as text: what the rule editor changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockEdit {
+    /// The comment above the header.
+    pub description: String,
+    /// The header line, e.g. `Host *.home.lan` or `Match host db exec "..."`; empty for a file's
+    /// lines before its first block.
+    pub header: String,
+    /// The lines in the block, as text.
+    pub body: String,
+}
+
+impl BlockEdit {
+    /// `block` in `file`, or without a block, the lines before the first one.
+    pub fn read(file: &ConfigFile, block: Option<&Block>) -> Self {
+        let (description, header) = match block {
+            Some(block) => (block.description(file), file.lines()[block.header()].text().trim().to_string()),
+            None => (String::new(), String::new()),
+        };
+        let mut body: Vec<&str> = file.lines()[body_range(file, block)].iter().map(|line| line.text().trim()).collect();
+        while body.last().is_some_and(|line| line.is_empty()) {
+            body.pop();
+        }
+        Self { description, header, body: body.join("\n") }
+    }
+}
+
+/// The lines a block holds, or, without one, the lines before the first block's description.
+fn body_range(file: &ConfigFile, block: Option<&Block>) -> Range<usize> {
+    match block {
+        Some(block) => own_lines(file, block),
+        None => {
+            let mut end = file.blocks().first().map_or(file.lines().len(), |first| first.description_lines().start);
+            while end > 0 && is_blank(&file.lines()[end - 1]) {
+                end -= 1;
+            }
+            0..end
+        }
+    }
+}
+
+/// `file` with `block` (or its lines before the first block) changed from `original` to `edit`.
+/// Unchanged parts keep their lines. Returns the new file and the line where the block starts.
+pub fn save_block(file: &ConfigFile, block: Option<&Block>, original: &BlockEdit, edit: &BlockEdit) -> (ConfigFile, usize) {
+    let mut out = Vec::new();
+    let own = body_range(file, block);
+    let range = match block {
+        Some(block) => {
+            match edit.description.trim_end() == original.description.trim_end() {
+                true => out.extend(file.lines()[block.description_lines()].iter().cloned()),
+                false => out.extend(edit.description.trim_end().lines().map(|line| Line::parse(format!("# {}", line.trim_end()).trim_end()))),
+            }
+            match edit.header.trim() == original.header.trim() {
+                true => out.push(file.lines()[block.header()].clone()),
+                false => out.push(Line::parse(edit.header.trim())),
+            }
+            host_range(file, block)
+        }
+        None => own.clone(),
+    };
+    let at = range.start + out.iter().position(is_header).unwrap_or(0);
+    if edit.body.trim_end() == original.body.trim_end() {
+        out.extend(file.lines()[own.clone()].iter().cloned());
+    } else {
+        let indent = match block {
+            Some(_) => file.lines()[own].iter().find(|line| line.directive().is_some()).map_or("  ", |line| indentation(line.text())),
+            None => "",
+        };
+        out.extend(edit.body.trim_end().lines().map(|line| if line.trim().is_empty() { Line::parse("") } else { Line::parse(&format!("{indent}{}", line.trim())) }));
+    }
+    let mut lines = file.lines().to_vec();
+    lines.splice(range, out);
+    (ConfigFile::from_lines(lines), at)
 }
 
 /// Something ssh would object to, at a line (counted from 0).
@@ -777,12 +897,56 @@ Host *
     }
 
     #[test]
+    fn splits_shared_blocks() {
+        let file = ConfigFile::parse(SAMPLE);
+        let shared = block(&file, "app");
+        let original = HostEdit::read(&file, &shared, "app");
+        let edit = HostEdit { user: "root".into(), ..original.clone() };
+        let (saved, header) = split_host(&file, &shared, &original, &edit).unwrap();
+        assert_eq!(
+            saved.to_text(),
+            SAMPLE.replace(
+                "# Production app\nHost app app2\n",
+                "# Production app\nHost app\n    HostName 10.0.0.9\n    User root\n    # keep the old port\n    ForwardAgent no\n\n# Production app\nHost app2\n"
+            )
+        );
+        assert_eq!(saved.lines()[header].text(), "Host app");
+        // the patterns staying behind must not match the host
+        let file = ConfigFile::parse("Host app *.lan\n  User x\n");
+        let shared = block(&file, "app");
+        let original = HostEdit::read(&file, &shared, "app");
+        let edit = HostEdit { alias: "app.lan".into(), ..original.clone() };
+        assert!(split_host(&file, &shared, &original, &edit).is_err());
+        assert!(split_host(&file, &shared, &original, &original).is_ok());
+    }
+
+    #[test]
+    fn edits_rules_as_text() {
+        let file = ConfigFile::parse(SAMPLE);
+        let rule = file.blocks().into_iter().find(|block| block.matches_all(&file)).unwrap();
+        let original = BlockEdit::read(&file, Some(&rule));
+        assert_eq!(original, BlockEdit { description: "defaults for all".into(), header: "Host *".into(), body: "ServerAliveInterval 30".into() });
+        let unchanged = save_block(&file, Some(&rule), &original, &original).0;
+        assert_eq!(unchanged.to_text(), SAMPLE);
+        let edit = BlockEdit { header: "Host * !db".into(), body: "ServerAliveInterval 30\nUser me".into(), ..original.clone() };
+        let (saved, at) = save_block(&file, Some(&rule), &original, &edit);
+        assert_eq!(saved.to_text(), SAMPLE.replace("Host *\n  ServerAliveInterval 30\n", "Host * !db\n  ServerAliveInterval 30\n  User me\n"));
+        assert_eq!(saved.lines()[at].text(), "Host * !db");
+        // the lines before the first block
+        let top = BlockEdit::read(&file, None);
+        assert_eq!(top.body, "# global defaults\nInclude conf.d/*.conf");
+        let (saved, _) = save_block(&file, None, &top, &BlockEdit { body: "Include conf.d/*.conf\nUser me".into(), ..top.clone() });
+        assert!(saved.to_text().starts_with("Include conf.d/*.conf\nUser me\n\n# Production app\n"), "{}", saved.to_text());
+        assert_eq!(remove_block(&file, &rule).to_text(), SAMPLE.replace("\n# defaults for all\nHost *\n  ServerAliveInterval 30\n", ""));
+    }
+
+    #[test]
     fn moves_hosts_with_their_lines() {
         let file = ConfigFile::parse(SAMPLE);
         let block = block(&file, "app2");
         let original = HostEdit::read(&file, &block, "app2");
         let edit = HostEdit { port: "2222".into(), ..original.clone() };
-        let (source, target, header) = move_host(&file, &block, &original, &edit, &ConfigFile::parse("Host other\n"));
+        let (source, target, header) = move_host(&file, &block, &original, &edit, &ConfigFile::parse("Host other\n")).unwrap();
         assert_eq!(source.to_text(), SAMPLE.replace("Host app app2\n", "Host app\n"));
         assert_eq!(
             target.to_text(),

@@ -81,6 +81,28 @@ pub struct Alternative {
     pub condition: String,
 }
 
+/// A part of a config file that applied to the destination: a block, or the lines before the
+/// file's first block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub file: PathBuf,
+    /// The block's header line, counted from 1; 0 for the lines before the first block.
+    pub line: usize,
+    /// The line after the section's last, counted from 1.
+    pub end: usize,
+    /// The header as written, e.g. `Host web1 web2`; `None` before the first block.
+    pub header: Option<String>,
+    /// It applies only if this holds when connecting.
+    pub condition: Option<String>,
+}
+
+impl Section {
+    /// Whether `source` is a line of this section.
+    pub fn contains(&self, source: &Source) -> bool {
+        matches!(source, Source::Line { file, line } if *file == self.file && (self.line..self.end).contains(line))
+    }
+}
+
 /// The host to connect to, and the user and port given with it (a jump host spec's
 /// `user@host:port`), which win over the config.
 #[derive(Debug, Clone, Copy, Default)]
@@ -141,6 +163,9 @@ pub struct Effective {
     original: String,
     values: Vec<Value>,
     alternatives: Vec<Alternative>,
+    /// Values that applied but came after one that had decided the setting already.
+    shadowed: Vec<Value>,
+    sections: Vec<Section>,
     errors: Vec<String>,
 }
 
@@ -149,7 +174,14 @@ pub fn evaluate(destination: Destination, files: &Files) -> Effective {
     let mut walk = Walk {
         pass: Pass::First,
         host: destination.host.to_string(),
-        effective: Effective { original: destination.host.to_string(), values: Vec::new(), alternatives: Vec::new(), errors: Vec::new() },
+        effective: Effective {
+            original: destination.host.to_string(),
+            values: Vec::new(),
+            alternatives: Vec::new(),
+            shadowed: Vec::new(),
+            sections: Vec::new(),
+            errors: Vec::new(),
+        },
         want_final: false,
     };
     for (key, keyword, value) in [("user", "User", destination.user), ("port", "Port", destination.port)] {
@@ -185,6 +217,21 @@ impl Effective {
     /// Files that could not be read, as user-facing messages.
     pub fn errors(&self) -> &[String] {
         &self.errors
+    }
+
+    /// Values that applied but lost to an earlier one for the same setting, in reading order.
+    pub fn shadowed(&self) -> &[Value] {
+        &self.shadowed
+    }
+
+    /// The value that decided `value`'s setting instead of it.
+    pub fn winner(&self, value: &Value) -> Option<&Value> {
+        self.values.iter().find(|winner| slot(&winner.key) == slot(&value.key))
+    }
+
+    /// The parts of the config that applied, conditionally or not, in reading order.
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
     }
 
     /// The value of `key` (lowercase).
@@ -363,19 +410,22 @@ impl Walk {
             Err(err) => return self.error(format!("{}: {err}", path.display())),
         };
         let mut applies = Applies::Yes;
+        let headers: Vec<usize> = config.blocks().iter().map(|block| block.header() + 1).collect();
+        let end_after = |line: usize| headers.iter().copied().find(|&header| header > line).unwrap_or(config.lines().len() + 1);
+        self.section(Section { file: path.to_path_buf(), line: 0, end: end_after(0), header: None, condition: join(conditions) });
         for (index, line) in config.lines().iter().enumerate() {
             let Some((keyword, args)) = line.directive() else { continue };
             let key = keyword.to_ascii_lowercase();
-            match key.as_str() {
-                "host" => {
-                    applies = self.host_matches(args);
-                    continue;
-                }
-                "match" => {
-                    applies = self.match_applies(args);
-                    continue;
-                }
-                _ => {}
+            if key == "host" || key == "match" {
+                applies = if key == "host" { self.host_matches(args) } else { self.match_applies(args) };
+                let condition = match &applies {
+                    Applies::No => continue,
+                    Applies::Yes => join(conditions),
+                    Applies::If(more) => join(&[conditions, more.as_slice()].concat()),
+                };
+                let header = Some(line.text().trim().to_string());
+                self.section(Section { file: path.to_path_buf(), line: index + 1, end: end_after(index + 1), header, condition });
+                continue;
             }
             let conditions: Vec<String> = match &applies {
                 Applies::No => continue,
@@ -405,10 +455,15 @@ impl Walk {
             return;
         }
         let accumulates = ACCUMULATING.contains(&key.as_str());
-        if !accumulates && self.effective.values.iter().any(|value| slot(&value.key) == slot(&key)) {
+        let value = Value { key, keyword: keyword.to_string(), args: args.to_vec(), source };
+        if !accumulates && self.effective.values.iter().any(|decided| slot(&decided.key) == slot(&value.key)) {
+            // the second reading meets the values of the first again
+            let known = self.effective.values.iter().chain(&self.effective.shadowed).any(|known| known.source == value.source);
+            if conditions.is_empty() && !known {
+                self.effective.shadowed.push(value);
+            }
             return;
         }
-        let value = Value { key, keyword: keyword.to_string(), args: args.to_vec(), source };
         if conditions.is_empty() {
             self.effective.values.push(value);
         } else {
@@ -416,6 +471,13 @@ impl Walk {
             if !self.effective.alternatives.contains(&alternative) {
                 self.effective.alternatives.push(alternative);
             }
+        }
+    }
+
+    /// Records a section once: the second reading meets it again.
+    fn section(&mut self, section: Section) {
+        if !self.effective.sections.iter().any(|known| known.file == section.file && known.line == section.line) {
+            self.effective.sections.push(section);
         }
     }
 
@@ -499,6 +561,10 @@ impl Walk {
 }
 
 /// `ProxyJump` and `ProxyCommand` exclude each other: the first one found wins.
+fn join(conditions: &[String]) -> Option<String> {
+    (!conditions.is_empty()).then(|| conditions.join(" and "))
+}
+
 fn slot(key: &str) -> &str {
     match key {
         "proxyjump" => "proxycommand",
@@ -507,7 +573,7 @@ fn slot(key: &str) -> &str {
 }
 
 /// `Host` patterns: any matches `host` as typed (case-sensitive) and no negated one does.
-pub(crate) fn host_matches(host: &str, patterns: &[String]) -> bool {
+pub fn host_matches(host: &str, patterns: &[String]) -> bool {
     let mut matched = false;
     for pattern in patterns {
         let (negated, pattern) = match pattern.strip_prefix('!') {
@@ -775,6 +841,42 @@ mod tests {
         assert_eq!(a.port(), "5");
         let other = evaluate(Destination::host("other"), &files(&config));
         assert_eq!(other.port(), "5");
+    }
+
+    #[test]
+    fn records_what_applied_and_what_lost() {
+        let dir = Dir::new("sections");
+        let config = dir.write(
+            "config",
+            "User top\n\nHost web1 web2\n  User deploy\n  Port 2201\nHost web1\n  Port 2202\nMatch exec true\n  Port 1\nHost db\n  Port 3\nHost *\n  Port 22\n  IdentityFile one\n",
+        );
+        let effective = evaluate(Destination::host("web1"), &files(&config));
+        let sections: Vec<(usize, usize, Option<&str>, Option<&str>)> = effective
+            .sections()
+            .iter()
+            .map(|section| (section.line, section.end, section.header.as_deref(), section.condition.as_deref()))
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                (0, 3, None, None),
+                (3, 6, Some("Host web1 web2"), None),
+                (6, 8, Some("Host web1"), None),
+                (8, 10, Some("Match exec true"), Some("\"true\" succeeds")),
+                (12, 15, Some("Host *"), None),
+            ]
+        );
+        // the user set at the top wins; later users and ports lost to earlier ones
+        let lost: Vec<(String, usize)> = effective
+            .shadowed()
+            .iter()
+            .map(|value| match &value.source {
+                Source::Line { line, .. } => (value.text(), *line),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(lost, [("deploy".to_string(), 4), ("2202".to_string(), 7), ("22".to_string(), 13)]);
+        assert!(effective.sections()[1].contains(&effective.winner(&effective.shadowed()[1]).unwrap().source));
     }
 
     #[test]

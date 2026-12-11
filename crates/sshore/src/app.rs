@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use egui::{Align, Align2, Frame, Id, Key, Layout, Margin, Modifiers, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2};
 use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 
-use sshore_core::hosts::{Host, Hosts};
+use sshore_core::config::{Block, ConfigFile, Line as ConfigLine};
+use sshore_core::hosts::{Entry, Host, Hosts};
 use sshore_core::settings::Settings;
-use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source, Value};
+use sshore_core::effective::{self, Auth, Destination, Effective, Files, Section, Source, Value};
 use sshore_core::store::{self, Decrypted, Index, StoreConfig, StoreKey, StoredEntry, never_save};
 use sshore_core::{askpass, handover, keyring, launch};
 
-use crate::editor::{Editor, FileEditor, HostEditor};
+use crate::editor::{BlockEditor, Editor, FileEditor, HostEditor};
 use crate::icons::Icon;
 use crate::store_dialog::{self, StoreDialog};
 use crate::theme::{self, Kind};
@@ -42,10 +43,32 @@ fn search_id() -> Id {
     Id::unique("search")
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum Selection {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Selection {
     Host(String),
     File(PathBuf),
+    /// A rule: the block whose header is at this line (from 0) of the file, or, for `None`, the
+    /// lines before the file's first block.
+    Rule(PathBuf, Option<usize>),
+}
+
+/// A sidebar row.
+struct Row {
+    selection: Selection,
+    /// How many `Include`s deep its file is.
+    depth: usize,
+    /// A host's file and block header, to join the hosts one block names.
+    block: Option<(usize, usize)>,
+    /// A file's row repeated where it goes on after the files it includes.
+    continued: bool,
+}
+
+/// What the selected rule applies to: hosts and what ssh uses for them.
+struct RuleShown {
+    selection: Selection,
+    applies: Vec<(String, Effective)>,
+    /// Hosts a `Host` rule does not apply to although their HostName matches it.
+    missed: Vec<String>,
 }
 
 /// What ssh will use for the selected host.
@@ -135,7 +158,10 @@ pub(crate) struct Sshore {
     /// The store index: which hosts have a saved password while the database is locked.
     index: Option<Vec<StoredEntry>>,
     selected: Option<Selection>,
+    /// Scroll the sidebar to the selection at the next frame.
+    reveal: bool,
     shown: Option<Shown>,
+    shown_rule: Option<RuleShown>,
     search: String,
     /// The last reload by hand: when, in which frame, and what changed.
     reloaded: Option<(Instant, u64, String)>,
@@ -164,7 +190,9 @@ impl Sshore {
             next_keyring_check: Instant::now() + KEYRING_CHECK,
             handovers: Vec::new(),
             selected: None,
+            reveal: false,
             shown: None,
+            shown_rule: None,
             search: String::new(),
             reloaded: None,
             dialog: None,
@@ -324,30 +352,52 @@ impl Sshore {
         self.settings.save().map_err(|err| format!("could not save settings: {err}"))
     }
 
-    /// Sidebar entries matching the search, in display order. A category matching the search
-    /// shows all its hosts; a host matching it shows with its category.
-    fn visible_entries(&self) -> Vec<Selection> {
+    /// Sidebar rows matching the search, in the order ssh reads them. A file matching the search
+    /// shows all its hosts and rules; a host or rule matching it shows with its file.
+    fn visible_entries(&self) -> Vec<Row> {
         let query = self.search.trim().to_lowercase();
         let matches = |text: &str| text.to_lowercase().contains(&query);
-        let mut entries = Vec::new();
-        for (file_index, file) in self.hosts.files().iter().enumerate() {
-            let category_matches = matches(&search_name(file.path()));
-            let hosts: Vec<Selection> = self
-                .hosts
-                .hosts()
-                .iter()
-                .filter(|host| host.file() == file_index && (category_matches || matches(host.alias())))
-                .map(|host| Selection::Host(host.alias().to_string()))
-                .collect();
-            if category_matches || !hosts.is_empty() {
-                entries.push(Selection::File(file.path().to_path_buf()));
-                entries.extend(hosts);
+        let files = self.hosts.files();
+        let file_matches: Vec<bool> = files.iter().map(|file| matches(&search_name(file.path()))).collect();
+        let mut rows: Vec<(usize, Row)> = Vec::new();
+        for entry in self.hosts.entries() {
+            match entry {
+                Entry::File { file, depth } => {
+                    rows.push((*file, Row { selection: Selection::File(files[*file].path().to_path_buf()), depth: *depth, block: None, continued: false }))
+                }
+                Entry::Host { host, depth } => {
+                    let host = &self.hosts.hosts()[*host];
+                    if file_matches[host.file()] || matches(host.alias()) {
+                        let row = Row { selection: Selection::Host(host.alias().to_string()), depth: *depth, block: Some((host.file(), host.block().header())), continued: false };
+                        rows.push((host.file(), row));
+                    }
+                }
+                Entry::Rule { file, block, depth } => {
+                    let path = files[*file].path();
+                    if file_matches[*file] || matches(&rule_label(files[*file].config(), block.as_ref())) {
+                        let row = Row { selection: Selection::Rule(path.to_path_buf(), block.as_ref().map(Block::header)), depth: *depth, block: None, continued: false };
+                        rows.push((*file, row));
+                    }
+                }
             }
         }
-        entries
+        // a file shows when it matches or holds something that does
+        let shown: Vec<bool> = (0..files.len())
+            .map(|file| file_matches[file] || rows.iter().any(|(of, row)| *of == file && !matches!(row.selection, Selection::File(_))))
+            .collect();
+        let mut visible: Vec<Row> = Vec::new();
+        for (file, row) in rows.into_iter().filter(|(file, row)| !matches!(row.selection, Selection::File(_)) || shown[*file]) {
+            // back from an included file: say whose rows these are
+            if !matches!(row.selection, Selection::File(_)) && visible.last().is_some_and(|last| last.depth > row.depth) {
+                let path = files[file].path().to_path_buf();
+                visible.push(Row { selection: Selection::File(path), depth: row.depth, block: None, continued: true });
+            }
+            visible.push(row);
+        }
+        visible
     }
 
-    fn select(&mut self, selection: Selection) {
+    pub(crate) fn select(&mut self, selection: Selection) {
         if let Some(editor) = &self.editor {
             if editor.changed() {
                 self.error("Save or cancel the edit first.");
@@ -355,9 +405,44 @@ impl Sshore {
             }
             self.editor = None;
         }
+        self.reveal = true;
         match selection {
             Selection::Host(alias) => self.select_host(alias),
-            Selection::File(path) => self.selected = Some(Selection::File(path)),
+            other => self.selected = Some(other),
+        }
+    }
+
+    /// The sidebar entry holding line `line` (from 1) of `path`: the shown host or another host
+    /// when the line is in its block, else the rule. `None` for files not in the sidebar.
+    fn entry_at(&self, path: &Path, line: usize) -> Option<Selection> {
+        let index = self.hosts.file_index(path)?;
+        let config = self.hosts.files()[index].config();
+        let Some(block) = config.blocks().into_iter().rfind(|block| block.header() < line) else {
+            return Some(Selection::Rule(path.to_path_buf(), None));
+        };
+        let defines = |host: &Host| host.file() == index && host.block().header() == block.header();
+        if let Some(Selection::Host(alias)) = &self.selected
+            && self.hosts.find(alias).is_some_and(defines)
+        {
+            return Some(Selection::Host(alias.clone()));
+        }
+        Some(match self.hosts.hosts().iter().find(|host| defines(host)) {
+            Some(host) => Selection::Host(host.alias().to_string()),
+            None => Selection::Rule(path.to_path_buf(), Some(block.header())),
+        })
+    }
+
+    /// `selection` as the sidebar shows it: a block that now names a new host is that host.
+    pub(crate) fn sidebar_selection(&self, selection: Selection) -> Selection {
+        match &selection {
+            Selection::Rule(path, Some(header)) => {
+                let index = self.hosts.file_index(path);
+                match self.hosts.hosts().iter().find(|host| Some(host.file()) == index && host.block().header() == *header) {
+                    Some(host) => Selection::Host(host.alias().to_string()),
+                    None => selection,
+                }
+            }
+            _ => selection,
         }
     }
 
@@ -383,7 +468,7 @@ impl Sshore {
             return;
         }
         let pressed = |key| ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key));
-        let entries = self.visible_entries();
+        let entries: Vec<Selection> = self.visible_entries().into_iter().map(|row| row.selection).collect();
         if ctx.memory(|memory| memory.has_focus(search_id())) {
             if pressed(Key::ArrowDown)
                 && let Some(first) = entries.first()
@@ -393,7 +478,7 @@ impl Sshore {
             } else if pressed(Key::Enter) {
                 let mut hosts = entries.iter().filter_map(|entry| match entry {
                     Selection::Host(alias) => Some(alias),
-                    Selection::File(_) => None,
+                    _ => None,
                 });
                 if let (Some(alias), None) = (hosts.next(), hosts.next()) {
                     self.connect(&alias.clone());
@@ -439,7 +524,7 @@ impl Sshore {
             return self.error("Save or cancel the edit first.");
         }
         let file = match &self.selected {
-            Some(Selection::File(path)) => Some(path.clone()),
+            Some(Selection::File(path) | Selection::Rule(path, _)) => Some(path.clone()),
             Some(Selection::Host(alias)) => self.hosts.find(alias).map(|host| self.hosts.files()[host.file()].path().to_path_buf()),
             None => None,
         };
@@ -496,9 +581,11 @@ impl Sshore {
         }
         self.index = self.settings.store.as_ref().and_then(Index::load);
         self.reopen_store();
+        self.shown_rule = None;
         match self.selected.clone() {
             Some(Selection::Host(alias)) if self.hosts.find(&alias).is_some() => self.select_host(alias),
-            Some(Selection::File(path)) if self.hosts.files().iter().any(|file| file.path() == path) => {}
+            Some(Selection::File(path)) if self.hosts.file_index(&path).is_some() => {}
+            Some(Selection::Rule(path, header)) if self.rule_block(&path, header).is_some() => {}
             _ => self.selected = None,
         }
     }
@@ -683,6 +770,15 @@ impl Sshore {
                     }
                     display_path(&path)
                 }
+                (None, Some(Selection::Rule(path, header))) => match self.rule_block(&path, header) {
+                    Some((config, block)) => {
+                        if theme::button(ui, Kind::Secondary, Some(Icon::Edit), "Edit").clicked() {
+                            self.edit_rule(&path, header);
+                        }
+                        rule_label(&config, block.as_ref())
+                    }
+                    None => String::new(),
+                },
                 _ => String::new(),
             };
             ui.add_space(8.0);
@@ -747,55 +843,108 @@ impl Sshore {
             });
     }
 
-    /// Each config file followed by its hosts.
+    /// The files with their hosts and rules, in the order ssh reads them; included files nest
+    /// where they are included.
     fn sidebar(&mut self, ui: &mut Ui) {
+        const NEST: f32 = 12.0;
         let palette = theme::palette(ui);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            for (index, entry) in self.visible_entries().into_iter().enumerate() {
-                let selected = self.selected.as_ref() == Some(&entry);
-                match entry {
+            // the previous row's block and its icon, to join hosts that share a block
+            let mut previous: Option<((usize, usize), Rect)> = None;
+            for (index, row) in self.visible_entries().into_iter().enumerate() {
+                let selected = self.selected.as_ref() == Some(&row.selection);
+                let nest = row.depth as f32 * NEST;
+                let (response, action) = match &row.selection {
                     Selection::File(path) => {
                         if index > 0 {
-                            ui.add_space(10.0);
+                            ui.add_space(if row.depth == 0 { 10.0 } else { 4.0 });
                         }
-                        let text = display_path(&path);
+                        let text = if row.continued { format!("{}, continued", display_path(path)) } else { display_path(path) };
                         let row = theme::ListRow {
                             selected,
                             icon: Icon::File,
                             text: &text,
                             font: theme::medium(12.5),
                             text_color: palette.muted,
-                            indent: 0.0,
+                            indent: nest,
                             action: (Icon::Edit, "Edit in your editor"),
                         };
-                        let (response, edit) = row.show(ui);
-                        if edit {
-                            self.edit(&path);
-                        } else if response.clicked() {
-                            self.selected = Some(Selection::File(path));
-                        }
+                        row.show(ui)
                     }
                     Selection::Host(alias) => {
-                        let row = theme::ListRow {
+                        let list_row = theme::ListRow {
                             selected,
                             icon: Icon::Server,
-                            text: &alias,
+                            text: alias,
                             font: egui::FontId::proportional(14.0),
                             text_color: palette.text,
-                            indent: 10.0,
+                            indent: 10.0 + nest,
                             action: (Icon::Play, "Connect"),
                         };
-                        let (response, connect) = row.show(ui);
-                        if connect {
-                            self.connect(&alias);
-                        } else if response.clicked() {
-                            self.select_host(alias);
-                        }
+                        list_row.show(ui)
                     }
+                    Selection::Rule(path, header) => {
+                        let text = self.rule_block(path, *header).map(|(config, block)| rule_label(&config, block.as_ref())).unwrap_or_default();
+                        let row = theme::ListRow {
+                            selected,
+                            icon: Icon::Asterisk,
+                            text: &text,
+                            font: egui::FontId::proportional(13.0),
+                            text_color: palette.muted,
+                            indent: 10.0 + nest,
+                            action: (Icon::Edit, "Edit"),
+                        };
+                        row.show(ui)
+                    }
+                };
+                if selected && std::mem::take(&mut self.reveal) {
+                    response.scroll_to_me(None);
+                }
+                // hosts named by one Host line: a bracket joins them
+                let icon = Rect::from_center_size(pos2(response.rect.left() + 10.0 + nest + 2.0, response.rect.center().y), vec2(4.0, 12.0));
+                if let (Some(block), Some((before, above))) = (row.block, previous)
+                    && before == block
+                {
+                    let x = icon.left();
+                    let stroke = Stroke::new(1.0, palette.faint);
+                    ui.painter().line_segment([pos2(x, above.center().y), pos2(x, icon.center().y)], stroke);
+                    for y in [above.center().y, icon.center().y] {
+                        ui.painter().line_segment([pos2(x, y), pos2(x + 4.0, y)], stroke);
+                    }
+                }
+                previous = row.block.map(|block| (block, icon));
+                match row.selection {
+                    Selection::File(path) if action => self.edit(&path),
+                    Selection::Host(alias) if action => self.connect(&alias),
+                    Selection::Rule(path, header) if action => {
+                        self.select(Selection::Rule(path.clone(), header));
+                        self.edit_rule(&path, header);
+                    }
+                    selection if response.clicked() => self.select(selection),
+                    _ => {}
                 }
             }
         });
+    }
+
+    /// The file and block of a rule; `None` when the file or block is gone.
+    fn rule_block(&self, path: &Path, header: Option<usize>) -> Option<(ConfigFile, Option<Block>)> {
+        let config = self.hosts.files()[self.hosts.file_index(path)?].config();
+        match header {
+            Some(header) => config.blocks().into_iter().find(|block| block.header() == header).map(|block| (config.clone(), Some(block))),
+            None => Some((config.clone(), None)),
+        }
+    }
+
+    fn edit_rule(&mut self, path: &Path, header: Option<usize>) {
+        if self.editor.as_ref().is_some_and(Editor::changed) {
+            return self.error("Save or cancel the edit first.");
+        }
+        match BlockEditor::open(&self.hosts, path, header) {
+            Ok(editor) => self.editor = Some(Editor::Block(Box::new(editor))),
+            Err(err) => self.error(err),
+        }
     }
 
     fn details(&mut self, ui: &mut Ui) {
@@ -804,6 +953,7 @@ impl Sshore {
             (Some(editor), _) => editor.title(),
             (None, Some(Selection::Host(alias))) => format!("host {alias}"),
             (None, Some(Selection::File(path))) => format!("file {}", path.display()),
+            (None, Some(Selection::Rule(path, header))) => format!("rule {} {header:?}", path.display()),
             (None, None) => String::new(),
         };
         egui::ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
@@ -815,6 +965,7 @@ impl Sshore {
                 match self.selected.clone() {
                     Some(Selection::Host(alias)) if self.hosts.find(&alias).is_some() => self.host(&alias, ui),
                     Some(Selection::File(path)) => self.file(&path, ui),
+                    Some(Selection::Rule(path, header)) => self.rule(&path, header, ui),
                     _ => self.nothing_selected(ui),
                 }
             });
@@ -842,13 +993,133 @@ impl Sshore {
     }
 
     fn file(&mut self, path: &Path, ui: &mut Ui) {
-        let aliases: Vec<&str> = match self.hosts.files().iter().position(|file| file.path() == path) {
-            Some(index) => self.hosts.hosts().iter().filter(|host| host.file() == index).map(Host::alias).collect(),
-            None => Vec::new(),
-        };
-        let hosts = if aliases.is_empty() { "none".to_string() } else { aliases.join(", ") };
+        let Some(index) = self.hosts.file_index(path) else { return };
+        let aliases: Vec<&str> = self.hosts.hosts().iter().filter(|host| host.file() == index).map(Host::alias).collect();
+        let rules: Vec<String> = self
+            .hosts
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Rule { file, block, .. } if *file == index => Some(rule_label(self.hosts.files()[index].config(), block.as_ref())),
+                _ => None,
+            })
+            .collect();
+        let list = |items: Vec<String>| if items.is_empty() { "none".to_string() } else { items.join(", ") };
         theme::section(ui, "Config file");
-        theme::properties(ui, &[("Path", path.display().to_string()), ("Hosts", hosts)]);
+        theme::properties(
+            ui,
+            &[("Path", path.display().to_string()), ("Hosts", list(aliases.iter().map(|alias| alias.to_string()).collect())), ("Rules", list(rules))],
+        );
+    }
+
+    /// A rule: its settings, and the hosts it applies to with what it decides for them.
+    fn rule(&mut self, path: &Path, header: Option<usize>, ui: &mut Ui) {
+        let Some((config, block)) = self.rule_block(path, header) else { return };
+        let palette = theme::palette(ui);
+        let selection = Selection::Rule(path.to_path_buf(), header);
+        let header_line = block.as_ref().map(|block| ConfigLine::parse(config.lines()[block.header()].text()));
+        let host_patterns = header_line
+            .as_ref()
+            .and_then(ConfigLine::directive)
+            .filter(|(keyword, _)| keyword.eq_ignore_ascii_case("Host"))
+            .map(|(_, patterns)| patterns.to_vec());
+        if self.shown_rule.as_ref().is_none_or(|shown| shown.selection != selection) {
+            let line = header.map_or(0, |header| header + 1);
+            let (applies, others): (Vec<_>, Vec<_>) = self
+                .hosts
+                .hosts()
+                .iter()
+                .map(|host| (host.alias().to_string(), effective::evaluate(Destination::host(host.alias()), &Files::standard())))
+                .partition(|(_, effective)| effective.sections().iter().any(|section| section.file == path && section.line == line));
+            // Host compares the name typed, which surprises when the HostName matches instead
+            let missed = match &host_patterns {
+                Some(patterns) => {
+                    others.into_iter().filter(|(_, effective)| effective::host_matches(&effective.host_name(), patterns)).map(|(alias, _)| alias).collect()
+                }
+                None => Vec::new(),
+            };
+            self.shown_rule = Some(RuleShown { selection, applies, missed });
+        }
+        let description = block.as_ref().map(|block| block.description(&config)).unwrap_or_default();
+        if !description.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(description).color(palette.muted));
+        }
+
+        theme::section(ui, "Settings");
+        let lines = match &block {
+            Some(block) => block.body(),
+            None => 0..config.blocks().first().map_or(config.lines().len(), Block::header),
+        };
+        let mut settings = Rows::default();
+        for index in lines {
+            if let Some((keyword, args)) = config.lines()[index].directive() {
+                settings.push(keyword, vec![Line::from(args.join(" "), &Source::Line { file: path.to_path_buf(), line: index + 1 })]);
+            }
+        }
+        let mut click = None;
+        if settings.items.is_empty() {
+            theme::note(ui, "None.", palette.muted);
+        } else {
+            click = settings.show(ui);
+        }
+
+        theme::section(ui, "Applies to");
+        let explanation = match (&header_line, &host_patterns) {
+            (None, _) => "Lines before the first Host or Match apply to every host that reads this file.".to_string(),
+            (Some(_), None) => "Hosts that meet the criteria. exec, localnetwork, canonical and version are decided only when connecting; \
+                                sshore shows them as conditions and runs nothing."
+                .to_string(),
+            (Some(_), Some(patterns)) if patterns.iter().all(|pattern| sshore_core::config::is_concrete_pattern(pattern)) => {
+                format!("More settings for {}, read where this block stands.", patterns.join(", "))
+            }
+            (Some(_), Some(_)) => "Hosts whose name as typed after ssh matches, not their HostName; also names not in your config.".to_string(),
+        };
+        theme::note(ui, &format!("{explanation} Earlier values win over this rule's, and its values win over later ones."), palette.muted);
+        let shown = self.shown_rule.as_ref().expect("set above");
+        ui.add_space(6.0);
+        if shown.applies.is_empty() {
+            theme::note(ui, "No host in your config.", palette.muted);
+        } else {
+            let mut rows = Rows::default();
+            let line = header.map_or(0, |header| header + 1);
+            for (alias, effective) in &shown.applies {
+                let Some(section) = effective.sections().iter().find(|section| section.file == path && section.line == line) else { continue };
+                let mut lines = section_lines(effective, section, alias, true);
+                if let Some(first) = lines.first_mut() {
+                    first.muted = false;
+                }
+                rows.push_link(alias, Selection::Host(alias.clone()), lines);
+            }
+            click = click.or(rows.show(ui));
+        }
+        if let Some(patterns) = &host_patterns
+            && !shown.missed.is_empty()
+        {
+            ui.add_space(6.0);
+            let text = format!(
+                "Not {}: their HostName matches, but Host compares the name typed after ssh. Match host {} would compare the HostName.",
+                shown.missed.join(", "),
+                patterns.join(",")
+            );
+            theme::note(ui, &text, palette.warning);
+        }
+        if let Some(click) = click {
+            self.follow(click);
+        }
+    }
+
+    /// Goes to what was clicked in a details card.
+    fn follow(&mut self, click: Click) {
+        match click {
+            Click::Select(selection) => self.select(selection),
+            Click::Source(Source::Line { file, line }) => match self.entry_at(&file, line) {
+                Some(selection) => self.select(selection),
+                // the system config: not in the sidebar
+                None => self.edit(&file),
+            },
+            Click::Source(_) => {}
+        }
     }
 
     fn host(&mut self, alias: &str, ui: &mut Ui) {
@@ -863,15 +1134,50 @@ impl Sshore {
         }
         let Some(shown) = &self.shown else { return };
         theme::section(ui, "Connection");
-        let mut open = self.connection(shown).show(ui);
+        let mut click = self.connection(shown).show(ui);
         let settings = settings(&shown.effective);
         if !settings.items.is_empty() {
             theme::section(ui, "Settings");
-            open = open.or(settings.show(ui));
+            click = click.or(settings.show(ui));
         }
-        if let Some(file) = open {
-            self.edit(&file);
+        theme::section(ui, "Read from");
+        let palette = theme::palette(ui);
+        theme::note(
+            ui,
+            "What applies to this host, in the order ssh reads it. For most settings the first value found wins; \
+             key files, forwards and SendEnv add up.",
+            palette.muted,
+        );
+        ui.add_space(6.0);
+        click = click.or(self.read_from(shown).show(ui));
+        if let Some(click) = click {
+            self.follow(click);
         }
+    }
+
+    /// Every part of the config that applies to the shown host, with what it sets.
+    fn read_from(&self, shown: &Shown) -> Rows {
+        let effective = &shown.effective;
+        let defining = self.hosts.find(&shown.alias).map(|host| (self.hosts.files()[host.file()].path().to_path_buf(), host.block().header() + 1));
+        let mut rows = Rows::default();
+        for section in effective.sections() {
+            let used = effective.values().iter().chain(effective.alternatives().iter().map(|alternative| &alternative.value)).chain(effective.shadowed());
+            if section.header.is_none() && !used.into_iter().any(|value| section.contains(&value.source)) {
+                // nothing but comments and includes
+                continue;
+            }
+            let role = match &section.header {
+                None => "Top of file",
+                Some(_) if defining.as_ref() == Some(&(section.file.clone(), section.line)) => "This host",
+                Some(header) if names(header, &shown.alias) => "Also this host",
+                Some(_) => "Rule",
+            };
+            let text = section.header.clone().unwrap_or_else(|| "Lines before the first block".into());
+            let mut lines = vec![Line::from(text, &Source::Line { file: section.file.clone(), line: section.line.max(1) })];
+            lines.extend(section_lines(effective, section, &shown.alias, false));
+            rows.push(role, lines);
+        }
+        rows
     }
 
     /// Where the password for `user` on `alias` comes from when ssh asks for one.
@@ -954,11 +1260,92 @@ fn alternatives(effective: &Effective, key: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Rows of a properties card, with the files their values come from.
+/// What a section sets for `alias`, what of it loses to earlier values, and its condition. `brief`
+/// names only what is not used, for a list of hosts under the section itself.
+fn section_lines(effective: &Effective, section: &Section, alias: &str, brief: bool) -> Vec<Line> {
+    let muted = |text: String| Line { text, muted: true, source: None };
+    let mut lines = Vec::new();
+    let keywords = |values: Vec<&Value>| {
+        let mut words: Vec<&str> = Vec::new();
+        for value in values {
+            if !words.iter().any(|word| word.eq_ignore_ascii_case(&value.keyword)) {
+                words.push(&value.keyword);
+            }
+        }
+        words.join(", ")
+    };
+    let sets: Vec<&Value> = effective.values().iter().filter(|value| section.contains(&value.source)).collect();
+    let would: Vec<&Value> =
+        effective.alternatives().iter().map(|alternative| &alternative.value).filter(|value| section.contains(&value.source)).collect();
+    let lost: Vec<&Value> = effective.shadowed().iter().filter(|value| section.contains(&value.source)).collect();
+    // what it decides over the host's own lines, which come later
+    let over: Vec<&Value> = effective
+        .shadowed()
+        .iter()
+        .filter(|value| effective.winner(value).is_some_and(|winner| section.contains(&winner.source)))
+        .filter(|value| effective.sections().iter().any(|own| own.contains(&value.source) && own.header.as_deref().is_some_and(|header| names(header, alias))))
+        .collect();
+    let earlier = || -> String {
+        let earlier: Vec<String> = lost
+            .iter()
+            .map(|value| match effective.winner(value) {
+                Some(winner) => format!("{} ({} first)", value.keyword, source_label(&winner.source)),
+                None => value.keyword.clone(),
+            })
+            .collect();
+        earlier.join(", ")
+    };
+    match (sets.is_empty(), would.is_empty()) {
+        (false, _) if brief && lost.is_empty() => lines.push(muted("Uses all of it".into())),
+        (false, _) if brief => lines.push(muted(format!("Uses all but what is set earlier: {}", earlier()))),
+        (true, false) if brief => lines.push(muted("Would use all of it".into())),
+        (true, true) if brief && !lost.is_empty() => lines.push(muted(format!("Uses none of it, all is set earlier: {}", earlier()))),
+        (false, _) => lines.push(muted(format!("Sets {}", keywords(sets)))),
+        (true, false) => lines.push(muted(format!("Would set {}", keywords(would)))),
+        (true, true) if lost.is_empty() => lines.push(muted("Sets nothing".into())),
+        (true, true) => lines.push(muted("Sets nothing: all of it is set earlier".into())),
+    }
+    if !over.is_empty() {
+        lines.push(muted(format!("Wins over {alias}'s own {}, which comes later", keywords(over))));
+    }
+    if !lost.is_empty() && !brief {
+        lines.push(muted(format!("Not used, set earlier: {}", earlier())));
+    }
+    if let Some(condition) = &section.condition {
+        lines.push(muted(format!("Only if {condition}")));
+    }
+    lines
+}
+
+/// Whether a `Host` line names `alias` itself, not by pattern.
+fn names(header: &str, alias: &str) -> bool {
+    match ConfigLine::parse(header).directive() {
+        Some((keyword, patterns)) => keyword.eq_ignore_ascii_case("Host") && patterns.iter().any(|pattern| pattern == alias),
+        None => false,
+    }
+}
+
+/// How the sidebar names a rule: its header line, or "Top of file".
+pub(crate) fn rule_label(config: &ConfigFile, block: Option<&Block>) -> String {
+    match block {
+        Some(block) => config.lines()[block.header()].text().trim().to_string(),
+        None => "Top of file".into(),
+    }
+}
+
+/// What was clicked in a details card.
+enum Click {
+    /// A value's source: go to its line.
+    Source(Source),
+    Select(Selection),
+}
+
+/// Rows of a properties card, with where their values come from.
 #[derive(Default)]
 struct Rows {
     items: Vec<theme::Property>,
-    files: Vec<Vec<Option<PathBuf>>>,
+    sources: Vec<Vec<Option<Source>>>,
+    keys: Vec<Option<Selection>>,
 }
 
 /// One line of a value and where it comes from.
@@ -980,11 +1367,16 @@ impl Line {
 
 impl Rows {
     fn push(&mut self, key: &str, lines: Vec<Line>) {
-        let files = lines.iter().map(|line| match &line.source {
-            Some(Source::Line { file, .. }) => Some(file.clone()),
-            _ => None,
-        });
-        self.files.push(files.collect());
+        self.push_row(key, None, lines);
+    }
+
+    /// A row whose key goes to `selection`.
+    fn push_link(&mut self, key: &str, selection: Selection, lines: Vec<Line>) {
+        self.push_row(key, Some(selection), lines);
+    }
+
+    fn push_row(&mut self, key: &str, selection: Option<Selection>, lines: Vec<Line>) {
+        self.sources.push(lines.iter().map(|line| line.source.clone()).collect());
         let lines = lines
             .into_iter()
             .map(|line| theme::ValueLine {
@@ -994,7 +1386,8 @@ impl Rows {
                 muted: line.muted,
             })
             .collect();
-        self.items.push(theme::Property { key: key.to_string(), lines });
+        self.items.push(theme::Property { key: key.to_string(), key_link: selection.is_some(), lines });
+        self.keys.push(selection);
     }
 
     /// `value` with where it comes from (a config line, else ssh's default), and what
@@ -1006,10 +1399,12 @@ impl Rows {
         self.push(label, lines);
     }
 
-    /// Draws the card; returns the file whose source was clicked.
-    fn show(&self, ui: &mut Ui) -> Option<PathBuf> {
-        let (row, line) = theme::property_rows(ui, &self.items)?;
-        self.files[row][line].clone()
+    /// Draws the card; returns what was clicked.
+    fn show(&self, ui: &mut Ui) -> Option<Click> {
+        match theme::property_rows(ui, &self.items)? {
+            (row, None) => self.keys[row].clone().map(Click::Select),
+            (row, Some(line)) => self.sources[row][line].clone().map(Click::Source),
+        }
     }
 }
 

@@ -342,12 +342,14 @@ pub fn properties(ui: &mut Ui, items: &[(impl AsRef<str>, String)]) {
 /// A row of [`property_rows`]: a key and one or more lines of value.
 pub struct Property {
     pub key: String,
+    /// The key can be clicked (something to go to).
+    pub key_link: bool,
     pub lines: Vec<ValueLine>,
 }
 
 impl Property {
     pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { key: key.into(), lines: vec![ValueLine { text: value.into(), muted: false, source: None, link: false }] }
+        Self { key: key.into(), key_link: false, lines: vec![ValueLine { text: value.into(), muted: false, source: None, link: false }] }
     }
 }
 
@@ -357,13 +359,13 @@ pub struct ValueLine {
     /// Secondary, e.g. a value that applies only under a condition.
     pub muted: bool,
     pub source: Option<String>,
-    /// The source can be clicked (a file to open).
+    /// The source can be clicked (a line to go to).
     pub link: bool,
 }
 
-/// Key/value rows, separated by lines, inside a card. Returns the row and line whose source was
-/// clicked.
-pub fn property_rows(ui: &mut Ui, items: &[Property]) -> Option<(usize, usize)> {
+/// Key/value rows, separated by lines, inside a card. Returns the row whose key (`None`) or line
+/// source (`Some(line)`) was clicked.
+pub fn property_rows(ui: &mut Ui, items: &[Property]) -> Option<(usize, Option<usize>)> {
     const KEY_WIDTH: f32 = 140.0;
     let palette = palette(ui);
     let mut clicked = None;
@@ -379,13 +381,21 @@ pub fn property_rows(ui: &mut Ui, items: &[Property]) -> Option<(usize, usize)> 
                 ui.spacing_mut().item_spacing.x = 12.0;
                 ui.allocate_ui_with_layout(vec2(KEY_WIDTH, 18.0), Layout::left_to_right(Align::Min), |ui| {
                     ui.set_min_width(KEY_WIDTH);
-                    ui.label(RichText::new(&item.key).color(palette.muted));
+                    ui.set_max_width(KEY_WIDTH);
+                    if item.key_link {
+                        let key = ui.add(Label::new(RichText::new(&item.key).color(palette.text)).truncate().sense(Sense::click()));
+                        if key.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            clicked = Some((index, None));
+                        }
+                    } else {
+                        ui.label(RichText::new(&item.key).color(palette.muted));
+                    }
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (number, line) in item.lines.iter().enumerate() {
                         if value_line(ui, line) {
-                            clicked = Some((index, number));
+                            clicked = Some((index, Some(number)));
                         }
                     }
                 });
@@ -417,7 +427,7 @@ fn value_line(ui: &mut Ui, line: &ValueLine) -> bool {
             let color = if line.link && response.hovered() { palette.muted } else { palette.faint };
             ui.painter().galley(rect.min + vec2(0.0, 2.0), galley, color);
             if line.link {
-                clicked = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open in the editor").clicked();
+                clicked = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show where this is").clicked();
             }
         }
     });

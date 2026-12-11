@@ -1,25 +1,27 @@
-//! Editing in the details pane: a host's settings as a form, a config file as text.
+//! Editing in the details pane: a host's settings as a form, a rule or a config file as text.
 //!
 //! The host form shows what the host's own block says. While it is edited, the changed files are
 //! evaluated in memory, so empty fields show what applies instead and a value that another
-//! block overrides says so before anything is written.
+//! block overrides says so before anything is written. The rule editor shows which hosts the
+//! rule applies to as it is edited.
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{RichText, TextEdit, Ui};
-use sshore_core::config::ConfigFile;
-use sshore_core::edit::{self, AuthChoice, HostEdit, Loaded, Problem};
+use sshore_core::config::{Block, ConfigFile, Line};
+use sshore_core::edit::{self, AuthChoice, BlockEdit, HostEdit, Loaded, Problem};
 use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source};
 use sshore_core::hosts::Hosts;
 use sshore_core::store;
 
-use crate::app::{Done, Lock, Sshore, display_path, source_label};
+use crate::app::{Done, Lock, Selection, Sshore, display_path, rule_label, source_label};
 use crate::icons::Icon;
 use crate::theme;
 
 pub(crate) enum Editor {
     Host(Box<HostEditor>),
+    Block(Box<BlockEditor>),
     File(FileEditor),
 }
 
@@ -30,6 +32,7 @@ impl Editor {
                 Some((alias, _)) => format!("Edit {alias}"),
                 None => "New host".into(),
             },
+            Self::Block(editor) => format!("Edit {}", editor.label()),
             Self::File(editor) => format!("Edit {}", display_path(&editor.loaded.path)),
         }
     }
@@ -38,8 +41,13 @@ impl Editor {
     pub(crate) fn changed(&self) -> bool {
         match self {
             Self::Host(editor) => {
-                editor.existing.is_none() || editor.edit != editor.original || editor.file != editor.existing_file() || !editor.password.is_empty()
+                editor.existing.is_none()
+                    || editor.edit != editor.original
+                    || editor.file != editor.existing_file()
+                    || editor.alone
+                    || !editor.password.is_empty()
             }
+            Self::Block(editor) => editor.edit != editor.original,
             Self::File(editor) => editor.text != editor.loaded.config.to_text(),
         }
     }
@@ -49,14 +57,15 @@ impl Editor {
         self.changed()
             && match self {
                 Self::Host(editor) => editor.plan.as_ref().is_ok_and(|plan| !plan.blocking),
+                Self::Block(editor) => editor.plan.as_ref().is_ok_and(|plan| !plan.blocking),
                 Self::File(editor) => !editor.blocking,
             }
     }
 }
 
-/// What a save did: the host to select afterwards, if any.
+/// What a save did: what to select afterwards, if anything.
 pub(crate) struct Saved {
-    pub alias: Option<String>,
+    pub select: Option<Selection>,
 }
 
 pub(crate) struct HostEditor {
@@ -71,9 +80,11 @@ pub(crate) struct HostEditor {
     /// A new password to save in KeePass; empty keeps the saved one.
     password: String,
     show_password: bool,
+    /// Give the host its own `Host` line instead of the one it shares.
+    alone: bool,
     plan: Result<Plan, String>,
     /// What `plan` was made for.
-    planned: Option<(HostEdit, PathBuf)>,
+    planned: Option<(HostEdit, PathBuf, bool)>,
     /// Delete was clicked once; the next click deletes.
     delete_armed: bool,
     /// Put the cursor into the name field at the next frame.
@@ -114,6 +125,7 @@ impl HostEditor {
             loaded,
             password: String::new(),
             show_password: false,
+            alone: false,
             plan: Err(String::new()),
             planned: None,
             delete_armed: false,
@@ -138,6 +150,7 @@ impl HostEditor {
             loaded,
             password: String::new(),
             show_password: false,
+            alone: false,
             plan: Err(String::new()),
             planned: None,
             delete_armed: false,
@@ -155,9 +168,33 @@ impl HostEditor {
         self.loaded.iter().position(|loaded| &loaded.path == path).ok_or_else(|| format!("{} is not an ssh config file here", display_path(path)))
     }
 
+    /// The other patterns on the host's `Host` line.
+    fn sharing(&self) -> Vec<String> {
+        let Some((alias, file)) = &self.existing else { return Vec::new() };
+        let Some(loaded) = self.loaded.iter().find(|loaded| &loaded.path == file) else { return Vec::new() };
+        let Some(block) = find_block(&loaded.config, alias) else { return Vec::new() };
+        block.host_patterns(&loaded.config).unwrap_or_default().iter().filter(|pattern| *pattern != alias).cloned().collect()
+    }
+
+    /// Other blocks that name the host itself, as `Host web1 (config:40)`.
+    fn also_named(&self) -> Vec<String> {
+        let Some((alias, file)) = &self.existing else { return Vec::new() };
+        let mut found = Vec::new();
+        for loaded in &self.loaded {
+            let own = (&loaded.path == file).then(|| find_block(&loaded.config, alias)).flatten().map(|block| block.header());
+            for block in loaded.config.blocks() {
+                if Some(block.header()) != own && block.host_patterns(&loaded.config).is_some_and(|patterns| patterns.iter().any(|pattern| pattern == alias)) {
+                    let at = source_label(&Source::Line { file: loaded.path.clone(), line: block.header() + 1 });
+                    found.push(format!("{} ({at})", loaded.config.lines()[block.header()].text().trim()));
+                }
+            }
+        }
+        found
+    }
+
     /// Works the plan out again if the form changed.
     fn refresh(&mut self, hosts: &Hosts) {
-        let current = (self.edit.clone(), self.file.clone());
+        let current = (self.edit.clone(), self.file.clone(), self.alone);
         if self.planned.as_ref() != Some(&current) {
             self.plan = self.make_plan(hosts);
             self.planned = Some(current);
@@ -189,14 +226,18 @@ impl HostEditor {
             Some((old, file)) if *file == self.file => {
                 let config = &self.loaded[target].config;
                 let block = find_block(config, old).ok_or_else(gone)?;
-                let (config, header) = edit::save_host(config, Some(&block), &self.original, &edit);
+                let shared = block.host_patterns(config).is_some_and(|patterns| patterns.len() > 1);
+                let (config, header) = match self.alone && shared {
+                    true => edit::split_host(config, &block, &self.original, &edit)?,
+                    false => edit::save_host(config, Some(&block), &self.original, &edit),
+                };
                 (vec![(target, config)], header)
             }
             Some((old, file)) => {
                 let source = self.index(file)?;
                 let config = &self.loaded[source].config;
                 let block = find_block(config, old).ok_or_else(gone)?;
-                let (source_config, target_config, header) = edit::move_host(config, &block, &self.original, &edit, &self.loaded[target].config);
+                let (source_config, target_config, header) = edit::move_host(config, &block, &self.original, &edit, &self.loaded[target].config)?;
                 (vec![(target, target_config), (source, source_config)], header)
             }
             None => {
@@ -298,18 +339,18 @@ impl HostEditor {
         {
             app.error(format!("The saved password is still under \"{old}\" in KeePass: unlock and rename the host again, or rename the entry yourself."));
         }
-        Ok(Saved { alias: Some(alias) })
+        Ok(Saved { select: Some(Selection::Host(alias)) })
     }
 
     fn delete(&mut self) -> Result<Saved, String> {
         let Some((alias, file)) = &self.existing else {
-            return Ok(Saved { alias: None });
+            return Ok(Saved { select: None });
         };
         let index = self.index(file)?;
         let config = &self.loaded[index].config;
         let block = find_block(config, alias).ok_or("the host is no longer in its file; reload")?;
         self.loaded[index].write(&edit::remove_host(config, &block, alias))?;
-        Ok(Saved { alias: None })
+        Ok(Saved { select: None })
     }
 
     fn show(&mut self, app: &mut Sshore, ui: &mut Ui) -> Option<Saved> {
@@ -331,15 +372,34 @@ impl HostEditor {
                         theme::note(ui, &format!("The old name stays in {}; change those yourself if needed.", references.join(", ")), palette.warning);
                     }
                 }
-                if let Some((old, file)) = &self.existing
-                    && let Some(loaded) = self.loaded.iter().find(|loaded| &loaded.path == file)
-                    && let Some(block) = find_block(&loaded.config, old)
-                {
-                    let others: Vec<&String> = block.host_patterns(&loaded.config).unwrap_or_default().iter().filter(|pattern| *pattern != old).collect();
-                    if !others.is_empty() {
-                        let others: Vec<&str> = others.iter().map(|pattern| pattern.as_str()).collect();
-                        theme::note(ui, &format!("Its settings are shared with {}: they are one Host line.", others.join(", ")), palette.muted);
+                let sharing = self.sharing();
+                let name = self.existing.as_ref().map_or("", |(old, _)| old.as_str());
+                let moving = self.existing.as_ref().is_some_and(|(_, file)| *file != self.file);
+                if !sharing.is_empty() {
+                    let others = sharing.join(" ");
+                    let keep = if sharing.len() == 1 { "keeps" } else { "keep" };
+                    let all = if sharing.len() == 1 { "both" } else { "all of them" };
+                    if moving {
+                        theme::note(ui, &format!("Moves {name} alone, with a copy of the settings; {others} {keep} them here."), palette.muted);
+                    } else if self.alone {
+                        theme::note(
+                            ui,
+                            &format!("{name} gets its own Host line, above the shared one, starting with the same settings; {others} {keep} them as they are."),
+                            palette.muted,
+                        );
+                        if theme::button(ui, theme::Kind::Secondary, None, "Keep sharing").clicked() {
+                            self.alone = false;
+                        }
+                    } else {
+                        theme::note(ui, &format!("Shares its Host line with {others}: the settings below apply to {all}."), palette.warning);
+                        if theme::button(ui, theme::Kind::Secondary, Some(Icon::Split), &format!("Edit {name} alone")).clicked() {
+                            self.alone = true;
+                        }
                     }
+                }
+                let also = self.also_named();
+                if !also.is_empty() {
+                    theme::note(ui, &format!("Also named by {}: settings there count where this block sets nothing.", also.join(", ")), palette.muted);
                 }
             });
             theme::form_row(ui, false, "Description", |ui| {
@@ -444,6 +504,12 @@ impl HostEditor {
                     theme::note(ui, &format!("Still named by {}; those lines stay as they are.", references.join(", ")), palette.warning);
                     ui.add_space(4.0);
                 }
+                let sharing = self.sharing();
+                if !sharing.is_empty() {
+                    let keep = if sharing.len() == 1 { "keeps" } else { "keep" };
+                    theme::note(ui, &format!("Removes only the name; {} {keep} the settings.", sharing.join(" ")), palette.muted);
+                    ui.add_space(4.0);
+                }
             }
             if theme::button(ui, kind, Some(Icon::Trash), label).clicked() {
                 if self.delete_armed {
@@ -528,6 +594,209 @@ fn value_notes(ui: &mut Ui, plan: &Plan, key: &str, set_here: bool) {
     }
 }
 
+/// A rule (a block without a host of its own, or a file's lines before its first block) as text.
+pub(crate) struct BlockEditor {
+    /// The rule's file as read when editing began; saving refuses to overwrite later changes.
+    loaded: Loaded,
+    /// The block's header line then (from 0); `None` for the lines before the first block.
+    header: Option<usize>,
+    original: BlockEdit,
+    edit: BlockEdit,
+    /// The config's hosts, to tell which the rule applies to.
+    aliases: Vec<String>,
+    plan: Result<BlockPlan, String>,
+    /// What `plan` was made for.
+    planned: Option<BlockEdit>,
+    delete_armed: bool,
+}
+
+/// The result of saving the rule, worked out but not written.
+struct BlockPlan {
+    config: ConfigFile,
+    /// The line the block starts at in it.
+    at: usize,
+    /// Problems in the rule's lines, and new ones elsewhere in the file.
+    problems: Vec<Problem>,
+    /// A new problem that makes ssh refuse the config.
+    blocking: bool,
+    /// The hosts it applies to, with the condition, if any.
+    applies: Vec<(String, Option<String>)>,
+}
+
+impl BlockEditor {
+    pub(crate) fn open(hosts: &Hosts, path: &Path, header: Option<usize>) -> Result<Self, String> {
+        let loaded = Loaded::read(path)?;
+        let block = Self::find(&loaded.config, header)?;
+        let original = BlockEdit::read(&loaded.config, block.as_ref());
+        let aliases = hosts.hosts().iter().map(|host| host.alias().to_string()).collect();
+        let mut editor =
+            Self { loaded, header, edit: original.clone(), original, aliases, plan: Err(String::new()), planned: None, delete_armed: false };
+        editor.refresh();
+        Ok(editor)
+    }
+
+    fn find(config: &ConfigFile, header: Option<usize>) -> Result<Option<Block>, String> {
+        match header {
+            Some(header) => match config.blocks().into_iter().find(|block| block.header() == header) {
+                Some(block) => Ok(Some(block)),
+                None => Err("The rule is no longer where it was; cancel and reload.".into()),
+            },
+            None => Ok(None),
+        }
+    }
+
+    fn label(&self) -> String {
+        let block = Self::find(&self.loaded.config, self.header).ok().flatten();
+        rule_label(&self.loaded.config, block.as_ref())
+    }
+
+    fn refresh(&mut self) {
+        if self.planned.as_ref() != Some(&self.edit) {
+            self.plan = self.make_plan();
+            self.planned = Some(self.edit.clone());
+        }
+    }
+
+    fn make_plan(&self) -> Result<BlockPlan, String> {
+        let block = Self::find(&self.loaded.config, self.header)?;
+        let header = Line::parse(self.edit.header.trim());
+        let patterns = match (&block, header.directive()) {
+            (None, _) => Vec::new(),
+            (Some(_), Some((keyword, args))) if keyword.eq_ignore_ascii_case("Host") => args.to_vec(),
+            (Some(_), Some((keyword, _))) if keyword.eq_ignore_ascii_case("Match") => Vec::new(),
+            (Some(_), _) => return Err("The first line must start with Host or Match, such as Host *.example.com".into()),
+        };
+        let body = ConfigFile::parse(&self.edit.body);
+        let starts_block =
+            body.lines().iter().filter_map(|line| line.directive()).find(|(keyword, _)| keyword.eq_ignore_ascii_case("Host") || keyword.eq_ignore_ascii_case("Match"));
+        if let Some((keyword, _)) = starts_block {
+            return Err(format!("{keyword} in the settings would start another block; edit the file for that."));
+        }
+        let (config, at) = edit::save_block(&self.loaded.config, block.as_ref(), &self.original, &self.edit);
+        let lines = match block {
+            Some(_) => at..config.blocks().into_iter().find(|block| block.header() == at).map_or(at + 1, |block| block.body().end),
+            None => 0..config.blocks().first().map_or(config.lines().len(), |first| first.description_lines().start),
+        };
+        let mut problems: Vec<Problem> = edit::check(&config).into_iter().filter(|problem| lines.contains(&problem.line)).collect();
+        let mut blocking = false;
+        for problem in edit::new_problems(&self.loaded.config, &config) {
+            blocking |= problem.fatal;
+            if !lines.contains(&problem.line) {
+                let at = source_label(&Source::Line { file: self.loaded.path.clone(), line: problem.line + 1 });
+                problems.push(Problem { message: format!("{at}: {}", problem.message), ..problem });
+            }
+        }
+        let files = Files { overlay: vec![(self.loaded.path.clone(), config.to_text())], ..Files::standard() };
+        let mut aliases = self.aliases.clone();
+        aliases.extend(patterns.into_iter().filter(|pattern| sshore_core::config::is_concrete_pattern(pattern) && !self.aliases.contains(pattern)));
+        let line = if self.header.is_some() { at + 1 } else { 0 };
+        let applies = aliases
+            .into_iter()
+            .filter_map(|alias| {
+                let effective = effective::evaluate(Destination::host(&alias), &files);
+                let section = effective.sections().iter().find(|section| section.file == self.loaded.path && section.line == line)?;
+                Some((alias, section.condition.clone()))
+            })
+            .collect();
+        Ok(BlockPlan { config, at, problems, blocking, applies })
+    }
+
+    fn save(&mut self) -> Result<Saved, String> {
+        self.refresh();
+        let plan = self.plan.as_ref().map_err(Clone::clone)?;
+        if plan.blocking {
+            return Err("Fix the problems marked in red first.".into());
+        }
+        self.loaded.write(&plan.config)?;
+        Ok(Saved { select: Some(Selection::Rule(self.loaded.path.clone(), self.header.map(|_| plan.at))) })
+    }
+
+    fn delete(&mut self) -> Result<Saved, String> {
+        let Some(block) = Self::find(&self.loaded.config, self.header)? else { return Ok(Saved { select: None }) };
+        self.loaded.write(&edit::remove_block(&self.loaded.config, &block))?;
+        Ok(Saved { select: Some(Selection::File(self.loaded.path.clone())) })
+    }
+
+    fn show(&mut self, app: &mut Sshore, ui: &mut Ui) -> Option<Saved> {
+        self.refresh();
+        let palette = theme::palette(ui);
+        let width = ui.available_width() - 140.0 - 12.0 - 32.0;
+        let hint = |text: &str| RichText::new(text).color(palette.faint);
+
+        theme::section(ui, if self.header.is_some() { "Rule" } else { "Top of file" });
+        theme::card(ui, |ui| {
+            if self.header.is_some() {
+                theme::form_row(ui, true, "Applies where", |ui| {
+                    let edit = TextEdit::singleline(&mut self.edit.header).font(egui::TextStyle::Monospace).hint_text(hint("Host *.example.com"));
+                    theme::text_edit(ui, edit, None, width);
+                });
+                theme::form_row(ui, false, "Description", |ui| {
+                    let edit = TextEdit::multiline(&mut self.edit.description).desired_rows(1).hint_text(hint("A comment above the line"));
+                    theme::text_edit(ui, edit, None, width);
+                });
+            }
+            theme::form_row(ui, self.header.is_none(), "Applies to", |ui| {
+                let text = match &self.plan {
+                    Ok(plan) if plan.applies.is_empty() => "No host in your config".to_string(),
+                    Ok(plan) => plan
+                        .applies
+                        .iter()
+                        .map(|(alias, condition)| match condition {
+                            Some(condition) => format!("{alias} (only if {condition})"),
+                            None => alias.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    Err(_) => String::new(),
+                };
+                ui.add(egui::Label::new(RichText::new(text).color(palette.text)).wrap());
+                let note = match self.header {
+                    Some(_) => "Read where it stands: for most settings, values found earlier win over it and it wins over those found later.",
+                    None => "Lines before the first Host or Match apply to every host that reads this file.",
+                };
+                theme::note(ui, note, palette.muted);
+            });
+        });
+
+        theme::section(ui, "Settings");
+        theme::card(ui, |ui| {
+            ui.add_space(8.0);
+            let edit = TextEdit::multiline(&mut self.edit.body)
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(6)
+                .hint_text(hint("ssh_config lines, e.g. ServerAliveInterval 30"));
+            theme::text_edit(ui, edit, None, ui.available_width());
+            ui.add_space(4.0);
+            match &self.plan {
+                Ok(plan) => {
+                    for problem in &plan.problems {
+                        theme::note(ui, &problem.message, if problem.fatal { palette.danger } else { palette.warning });
+                    }
+                }
+                Err(err) if !err.is_empty() => theme::note(ui, err, palette.danger),
+                Err(_) => {}
+            }
+            ui.add_space(4.0);
+        });
+
+        let mut saved = None;
+        if self.header.is_some() {
+            ui.add_space(16.0);
+            let (label, kind) = if self.delete_armed { ("Click again to delete", theme::Kind::Danger) } else { ("Delete rule", theme::Kind::Secondary) };
+            if theme::button(ui, kind, Some(Icon::Trash), label).clicked() {
+                if self.delete_armed {
+                    match self.delete() {
+                        Ok(done) => saved = Some(done),
+                        Err(err) => app.error(err),
+                    }
+                }
+                self.delete_armed = !self.delete_armed;
+            }
+        }
+        saved
+    }
+}
+
 pub(crate) struct FileEditor {
     loaded: Loaded,
     text: String,
@@ -561,7 +830,7 @@ impl FileEditor {
             return Err("Fix the problems marked in red first.".into());
         }
         self.loaded.write(&ConfigFile::parse(&self.text))?;
-        Ok(Saved { alias: None })
+        Ok(Saved { select: None })
     }
 
     fn show(&mut self, ui: &mut Ui) {
@@ -589,6 +858,7 @@ impl Sshore {
         };
         let saved = match &mut editor {
             Editor::Host(host) => host.show(self, ui),
+            Editor::Block(block) => block.show(self, ui),
             Editor::File(file) => {
                 file.show(ui);
                 None
@@ -607,6 +877,7 @@ impl Sshore {
         };
         let saved = match &mut editor {
             Editor::Host(host) => host.save(self),
+            Editor::Block(block) => block.save(),
             Editor::File(file) => file.save(),
         };
         self.editor = Some(editor);
@@ -619,8 +890,9 @@ impl Sshore {
     fn finish_editing(&mut self, saved: Saved) {
         self.editor = None;
         self.reload_quietly();
-        if let Some(alias) = saved.alias {
-            self.select_host(alias);
+        if let Some(selection) = saved.select {
+            let selection = self.sidebar_selection(selection);
+            self.select(selection);
         }
     }
 }

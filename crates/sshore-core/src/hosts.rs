@@ -47,6 +47,19 @@ impl Host {
     }
 }
 
+/// One row of the config as ssh reads it.
+#[derive(Debug, Clone)]
+pub enum Entry {
+    /// A file starts, read through `depth` `Include`s. Its entries follow, up to the next file
+    /// at the same depth or less; files it includes are nested where they are included.
+    File { file: usize, depth: usize },
+    /// The first block naming a concrete alias: index into [`Hosts::hosts`].
+    Host { host: usize, depth: usize },
+    /// Settings by pattern or condition (`Host *`, `Match ...`), more settings for hosts named
+    /// before, or the lines before a file's first block (`block: None`).
+    Rule { file: usize, block: Option<Block>, depth: usize },
+}
+
 /// `~/.ssh/config`, the files it includes, and the concrete host aliases they define.
 ///
 /// The system config is left out here: it holds defaults rather than hosts, which
@@ -55,6 +68,7 @@ impl Host {
 pub struct Hosts {
     files: Vec<SourceFile>,
     hosts: Vec<Host>,
+    entries: Vec<Entry>,
     errors: Vec<String>,
 }
 
@@ -82,6 +96,15 @@ impl Hosts {
     /// Hosts in ssh's evaluation order; an alias appears once, at its first definition.
     pub fn hosts(&self) -> &[Host] {
         &self.hosts
+    }
+
+    /// Every file, host and rule in the order ssh reads them.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn file_index(&self, path: &Path) -> Option<usize> {
+        self.files.iter().position(|file| file.path == path)
     }
 
     /// Files that could not be read, as user-facing messages.
@@ -112,24 +135,35 @@ impl Hosts {
         };
         let file = self.files.len();
         self.files.push(SourceFile { path: path.to_path_buf(), config: config.clone() });
+        self.entries.push(Entry::File { file, depth });
 
         // Walk lines in order so includes and hosts interleave the way ssh reads them.
         let blocks = config.blocks();
         let mut current: Option<&Block> = None;
+        let mut top_shown = false;
         for (index, line) in config.lines().iter().enumerate() {
             if let Some(block) = blocks.iter().find(|block| block.header() == index) {
                 current = Some(block);
+                let before = self.hosts.len();
                 for pattern in block.host_patterns(&config).unwrap_or_default() {
                     if is_concrete_pattern(pattern) && seen_aliases.insert(pattern.clone()) {
+                        self.entries.push(Entry::Host { host: self.hosts.len(), depth });
                         self.hosts.push(Host { alias: pattern.clone(), file, block: block.clone() });
                     }
                 }
-            }
-            let Some((keyword, args)) = line.directive() else { continue };
-            // An Include inside a Host or Match block only applies when that block matches.
-            if !keyword.eq_ignore_ascii_case("Include") || current.is_some_and(|block| !block.matches_all(&config)) {
+                if self.hosts.len() == before {
+                    self.entries.push(Entry::Rule { file, block: Some(block.clone()), depth });
+                }
                 continue;
             }
+            let Some((keyword, args)) = line.directive() else { continue };
+            if !keyword.eq_ignore_ascii_case("Include") {
+                if current.is_none() && !std::mem::replace(&mut top_shown, true) {
+                    self.entries.push(Entry::Rule { file, block: None, depth });
+                }
+                continue;
+            }
+            // an Include inside a block is read only where the block applies
             if depth >= MAX_INCLUDE_DEPTH {
                 self.errors.push(format!("{}: includes nested too deeply", path.display()));
                 continue;
@@ -165,7 +199,27 @@ mod tests {
 
         let hosts = Hosts::load_from(&main);
         let aliases: Vec<_> = hosts.hosts().iter().map(Host::alias).collect();
-        assert_eq!(aliases, ["first", "from-a", "dup", "from-b", "last"]);
+        assert_eq!(aliases, ["first", "from-a", "dup", "from-b", "last", "conditional"]);
+        // files nest where they are included; blocks naming no new host are rules
+        let rows: Vec<String> = hosts
+            .entries()
+            .iter()
+            .map(|entry| match entry {
+                Entry::File { file, depth } => format!("{depth} file {}", hosts.files()[*file].path().file_name().unwrap().to_string_lossy()),
+                Entry::Host { host, depth } => format!("{depth} host {}", hosts.hosts()[*host].alias()),
+                Entry::Rule { file, block, depth } => {
+                    let config = hosts.files()[*file].config();
+                    format!("{depth} rule {}", block.as_ref().map_or("top".into(), |block| config.lines()[block.header()].text().to_string()))
+                }
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "0 file config", "0 host first", "0 rule Host *", "1 file a.conf", "1 host from-a", "1 host dup", "1 file b.conf", "1 host from-b",
+                "0 host last", "1 file skipped.conf", "1 host conditional",
+            ]
+        );
         let dup = hosts.find("dup").unwrap();
         assert!(hosts.files()[dup.file()].path().ends_with("conf.d/a.conf"));
         assert_eq!(dup.block().description(hosts.files()[dup.file()].config()), "Team box");

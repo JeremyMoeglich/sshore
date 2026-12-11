@@ -313,7 +313,7 @@ ssh has no notion of "a host". It only has patterns that match a typed name. Opt
 5. Case: aliases are case-sensitive. **(verified)** Search can be case-insensitive, but `MyBox` and `mybox` are two different entries.
 
 ### 3.2 Host editor (implemented: `crates/sshore-core/src/edit.rs`, `crates/sshore/src/editor.rs`)
-Form fields: **name, description comment, file (changing it moves the host), HostName, User, Port, ProxyJump, auth mode, IdentityFile (+ IdentitiesOnly), the KeePass password.** Every other line of the block (comments included) is edited as text under "Other settings", so nothing is out of reach. Whole files, including `Host *`, `Match` blocks and `Include`s, are edited as text.
+Form fields: **name, description comment, file (changing it moves the host), HostName, User, Port, ProxyJump, auth mode, IdentityFile (+ IdentitiesOnly), the KeePass password.** Every other line of the block (comments included) is edited as text under "Other settings", so nothing is out of reach. A `Host` line naming several hosts is one block: the form edits it for all of them, unless the host is split off onto its own line first. Rules (`Host *` and other patterns, `Match` blocks, a file's lines before its first block) are edited as text with a live list of the hosts they apply to. Whole files are edited as text.
 
 The auth mode maps to native directives:
 
@@ -328,6 +328,8 @@ Candidates for more form fields, now in the text area: forwards, ForwardAgent (w
 ### 3.3 Details pane
 - Values come from sshore's own evaluation of the files (`crates/sshore-core/src/effective.rs`), never from `ssh -G`: it would run `Match exec` on every selection, give no provenance, and fail for every host on one bad line. Each value shows the file and line it comes from, or "default".
 - `Match` criteria that depend on the moment of connecting (`exec`, `localnetwork`, `canonical` with `CanonicalizeHostname`, `version`) are never evaluated. Their blocks count as not matching, and what they would set is shown under the value as "If …".
+- **Read from** lists every part of the config that applied to the host, in reading order: the file tops, its own block, other blocks naming it, and the rules. Each says which settings it decided, which of its values lost to an earlier one (and where that one is), and its condition. A rule's page lists the hosts it applies to with what of it they do not use; for a `Host` pattern it also names the hosts whose HostName matches but whose alias does not, since `Host` compares the name typed after ssh.
+- Known limit: a block decided by a value that a condition may change (a `Match host` after a conditional `HostName`) is shown as decided by the unconditional value.
 - Tests compare the evaluation with `ssh -F <file> -G` on sample configs, where ssh is installed.
 
 ### 3.4 Launch and askpass interactions
