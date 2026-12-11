@@ -71,6 +71,12 @@ pub(crate) struct Saved {
 pub(crate) struct HostEditor {
     /// The host's alias and file before editing; `None` for a new host.
     existing: Option<(String, PathBuf)>,
+    /// The line (from 0) of the block that defines the host in its file.
+    header: usize,
+    /// What applies to the other hosts before the edit, to tell which a save changes.
+    others_before: Vec<Other>,
+    /// The config already includes itself: not this edit's fault.
+    looped_before: bool,
     original: HostEdit,
     edit: HostEdit,
     /// The file the host is saved to; another than its current one moves it.
@@ -103,22 +109,108 @@ struct Plan {
     problems: Vec<Problem>,
     /// A new problem that makes ssh refuse the config: saving would break every connection.
     blocking: bool,
+    /// Other hosts the save changes, as `web2 (Port)`.
+    others: Vec<String>,
+}
+
+/// What applies to a host, by keyword: values, and conditional ones with their condition.
+type Signature = std::collections::BTreeMap<String, (String, Vec<String>)>;
+
+fn signature(effective: &Effective) -> Signature {
+    let mut signature = Signature::new();
+    for value in effective.values() {
+        signature.entry(value.key.clone()).or_insert_with(|| (value.keyword.clone(), Vec::new())).1.push(value.text());
+    }
+    for alternative in effective.alternatives() {
+        let value = &alternative.value;
+        signature.entry(value.key.clone()).or_insert_with(|| (value.keyword.clone(), Vec::new())).1.push(format!("{} if {}", value.text(), alternative.condition));
+    }
+    signature
+}
+
+/// The keywords whose values differ, as `Port, User`.
+fn differences(before: &Signature, after: &Signature) -> String {
+    let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let changed: Vec<&str> = keys
+        .into_iter()
+        .filter(|key| before.get(*key).map(|(_, values)| values) != after.get(*key).map(|(_, values)| values))
+        .filter_map(|key| before.get(key).or_else(|| after.get(key)).map(|(keyword, _)| keyword.as_str()))
+        .collect();
+    changed.join(", ")
+}
+
+/// The files as `overlay` texts, with `writes` in place of their current content.
+fn overlay(loaded: &[Loaded], writes: &[(usize, ConfigFile)]) -> Vec<(PathBuf, String)> {
+    loaded
+        .iter()
+        .enumerate()
+        .map(|(index, loaded)| {
+            let config = writes.iter().find(|(written, _)| *written == index).map_or(&loaded.config, |(_, config)| config);
+            (loaded.path.clone(), config.to_text())
+        })
+        .collect()
+}
+
+/// Another host as it was before the edit.
+struct Other {
+    alias: String,
+    host_name: String,
+    signature: Signature,
+    /// The blocks it reads, as file and header line (from 1).
+    reads: Vec<(PathBuf, usize)>,
+}
+
+impl Other {
+    fn read(alias: String, files: &Files) -> Self {
+        let effective = effective::evaluate(Destination::host(&alias), files);
+        let reads = effective.sections().iter().map(|section| (section.file.clone(), section.line)).collect();
+        Self { host_name: effective.host_name(), signature: signature(&effective), reads, alias }
+    }
+
+    /// Whether editing the block at `before` (file, line from 1) into one headed by `patterns`
+    /// can change what applies to this host: only blocks that apply to a host change it.
+    fn touched_by(&self, before: Option<&(PathBuf, usize)>, patterns: Option<&[String]>) -> bool {
+        before.is_some_and(|before| self.reads.contains(before))
+            || patterns.is_some_and(|patterns| effective::host_matches(&self.alias, patterns) || effective::host_matches(&self.host_name, patterns))
+    }
+}
+
+/// An `Include` loop in `files`, which ssh refuses (it reads every include, even of blocks that
+/// do not apply, so any destination finds it).
+fn include_loop(files: &Files) -> Option<String> {
+    looping(&effective::evaluate(Destination::host("sshore.invalid"), files))
+}
+
+/// The include loop `effective` ran into, said for the editor.
+fn looping(effective: &Effective) -> Option<String> {
+    let err = effective.errors().iter().find(|err| err.ends_with(": includes nested too deeply"))?;
+    let path = err.trim_end_matches(": includes nested too deeply");
+    Some(format!("The config would include itself, at {}; ssh refuses to read it then.", display_path(Path::new(path))))
+}
+
+/// What ssh would newly refuse in `after`, as `line 3: ...`.
+fn breaks(before: &ConfigFile, after: &ConfigFile) -> Option<String> {
+    edit::new_problems(before, after).into_iter().find(|problem| problem.fatal).map(|problem| format!("line {}: {}", problem.line + 1, problem.message))
 }
 
 fn load(hosts: &Hosts) -> Result<Vec<Loaded>, String> {
-    hosts.files().iter().map(|file| Loaded::read(file.path())).collect()
-}
-
-/// The first block naming `alias` in `config`: the one that defines it.
-fn find_block(config: &ConfigFile, alias: &str) -> Option<sshore_core::config::Block> {
-    config.blocks().into_iter().find(|block| block.host_patterns(config).is_some_and(|patterns| patterns.iter().any(|pattern| pattern == alias)))
+    let loaded: Vec<Loaded> = hosts.files().iter().map(|file| Loaded::read(file.path())).collect::<Result<_, _>>()?;
+    // what is shown must be what is edited: line numbers point into these files
+    if loaded.iter().zip(hosts.files()).any(|(loaded, file)| loaded.config != *file.config()) {
+        return Err("The config changed on disk since it was loaded; reload first.".into());
+    }
+    Ok(loaded)
 }
 
 impl HostEditor {
     pub(crate) fn new_host(hosts: &Hosts, file: PathBuf) -> Result<Self, String> {
         let loaded = load(hosts)?;
+        let files = Files { overlay: overlay(&loaded, &[]), ..Files::standard() };
         let mut editor = Self {
             existing: None,
+            header: 0,
+            others_before: hosts.hosts().iter().map(|host| Other::read(host.alias().to_string(), &files)).collect(),
+            looped_before: include_loop(&files).is_some(),
             original: HostEdit::default(),
             edit: HostEdit::default(),
             file,
@@ -140,10 +232,14 @@ impl HostEditor {
         let file = hosts.files()[host.file()].path().to_path_buf();
         let loaded = load(hosts)?;
         let config = &loaded.iter().find(|loaded| loaded.path == file).ok_or("the host's file is gone")?.config;
-        let block = find_block(config, alias).ok_or_else(|| format!("{alias} is no longer in {}; reload", display_path(&file)))?;
-        let original = HostEdit::read(config, &block, alias);
+        let original = HostEdit::read(config, host.block(), alias);
+        let files = Files { overlay: overlay(&loaded, &[]), ..Files::standard() };
+        let others = hosts.hosts().iter().map(|host| host.alias().to_string()).filter(|other| other != alias);
         let mut editor = Self {
             existing: Some((alias.to_string(), file.clone())),
+            header: host.block().header(),
+            others_before: others.map(|other| Other::read(other, &files)).collect(),
+            looped_before: include_loop(&files).is_some(),
             edit: original.clone(),
             original,
             file,
@@ -160,6 +256,13 @@ impl HostEditor {
         Ok(editor)
     }
 
+    /// The block that defines the host, as read.
+    fn own_block(&self) -> Option<Block> {
+        let (_, file) = self.existing.as_ref()?;
+        let loaded = self.loaded.iter().find(|loaded| &loaded.path == file)?;
+        loaded.config.blocks().into_iter().find(|block| block.header() == self.header)
+    }
+
     fn existing_file(&self) -> PathBuf {
         self.existing.as_ref().map_or_else(|| self.file.clone(), |(_, file)| file.clone())
     }
@@ -172,7 +275,7 @@ impl HostEditor {
     fn sharing(&self) -> Vec<String> {
         let Some((alias, file)) = &self.existing else { return Vec::new() };
         let Some(loaded) = self.loaded.iter().find(|loaded| &loaded.path == file) else { return Vec::new() };
-        let Some(block) = find_block(&loaded.config, alias) else { return Vec::new() };
+        let Some(block) = self.own_block() else { return Vec::new() };
         block.host_patterns(&loaded.config).unwrap_or_default().iter().filter(|pattern| *pattern != alias).cloned().collect()
     }
 
@@ -181,7 +284,7 @@ impl HostEditor {
         let Some((alias, file)) = &self.existing else { return Vec::new() };
         let mut found = Vec::new();
         for loaded in &self.loaded {
-            let own = (&loaded.path == file).then(|| find_block(&loaded.config, alias)).flatten().map(|block| block.header());
+            let own = (&loaded.path == file).then_some(self.header);
             for block in loaded.config.blocks() {
                 if Some(block.header()) != own && block.host_patterns(&loaded.config).is_some_and(|patterns| patterns.iter().any(|pattern| pattern == alias)) {
                     let at = source_label(&Source::Line { file: loaded.path.clone(), line: block.header() + 1 });
@@ -223,9 +326,9 @@ impl HostEditor {
         let target = self.index(&self.file)?;
         let gone = || format!("{} is no longer in its file; cancel and reload", self.original.alias);
         let (writes, header) = match &self.existing {
-            Some((old, file)) if *file == self.file => {
+            Some((_, file)) if *file == self.file => {
                 let config = &self.loaded[target].config;
-                let block = find_block(config, old).ok_or_else(gone)?;
+                let block = self.own_block().ok_or_else(gone)?;
                 let shared = block.host_patterns(config).is_some_and(|patterns| patterns.len() > 1);
                 let (config, header) = match self.alone && shared {
                     true => edit::split_host(config, &block, &self.original, &edit)?,
@@ -233,10 +336,10 @@ impl HostEditor {
                 };
                 (vec![(target, config)], header)
             }
-            Some((old, file)) => {
+            Some((_, file)) => {
                 let source = self.index(file)?;
                 let config = &self.loaded[source].config;
-                let block = find_block(config, old).ok_or_else(gone)?;
+                let block = self.own_block().ok_or_else(gone)?;
                 let (source_config, target_config, header) = edit::move_host(config, &block, &self.original, &edit, &self.loaded[target].config)?;
                 (vec![(target, target_config), (source, source_config)], header)
             }
@@ -260,12 +363,26 @@ impl HostEditor {
                 }
             }
         }
-        let overlay = writes.iter().map(|(index, config)| (self.loaded[*index].path.clone(), config.to_text())).collect();
-        let effective = effective::evaluate(Destination::host(alias), &Files { overlay, ..Files::standard() });
-        if let Some(err) = effective.errors().iter().find(|err| err.contains("nested too deeply")) {
-            return Err(format!("The config would include itself: {err}."));
+        let files = Files { overlay: overlay(&self.loaded, &writes), ..Files::standard() };
+        let effective = effective::evaluate(Destination::host(alias), &files);
+        if !self.looped_before
+            && let Some(err) = looping(&effective)
+        {
+            return Err(err);
         }
-        Ok(Plan { writes, block: (self.file.clone(), header..end), effective, problems, blocking })
+        let old = self.existing.as_ref().map(|(old, file)| (old.as_str(), (file.clone(), self.header + 1)));
+        let patterns = config.blocks().into_iter().find(|block| block.header() == header).and_then(|block| block.host_patterns(config));
+        let others = self
+            .others_before
+            .iter()
+            .filter(|other| other.alias != alias && Some(other.alias.as_str()) != old.as_ref().map(|(old, _)| *old))
+            .filter(|other| other.touched_by(old.as_ref().map(|(_, block)| block), patterns))
+            .filter_map(|other| {
+                let changed = differences(&other.signature, &signature(&effective::evaluate(Destination::host(&other.alias), &files)));
+                (!changed.is_empty()).then(|| format!("{} ({changed})", other.alias))
+            })
+            .collect();
+        Ok(Plan { writes, block: (self.file.clone(), header..end), effective, problems, blocking, others })
     }
 
     /// Lines outside the host's block that name it: jump hosts, `Match host` lists, other
@@ -274,7 +391,7 @@ impl HostEditor {
         let Some((alias, file)) = &self.existing else { return Vec::new() };
         let mut found = Vec::new();
         for loaded in &self.loaded {
-            let own = (&loaded.path == file).then(|| find_block(&loaded.config, alias).map(|block| block.header()..block.body().end)).flatten();
+            let own = (&loaded.path == file).then(|| self.own_block().map(|block| block.header()..block.body().end)).flatten();
             for (index, line) in loaded.config.lines().iter().enumerate() {
                 let Some((keyword, args)) = line.directive() else { continue };
                 if own.as_ref().is_some_and(|own| own.contains(&index))
@@ -348,8 +465,12 @@ impl HostEditor {
         };
         let index = self.index(file)?;
         let config = &self.loaded[index].config;
-        let block = find_block(config, alias).ok_or("the host is no longer in its file; reload")?;
-        self.loaded[index].write(&edit::remove_host(config, &block, alias))?;
+        let block = self.own_block().ok_or("the host is no longer in its file; reload")?;
+        let removed = edit::remove_host(config, &block, alias);
+        if let Some(err) = breaks(config, &removed) {
+            return Err(format!("Not deleted: ssh would then refuse the config at {err}"));
+        }
+        self.loaded[index].write(&removed)?;
         Ok(Saved { select: None })
     }
 
@@ -359,10 +480,16 @@ impl HostEditor {
         let width = ui.available_width() - 140.0 - 12.0 - 32.0;
         let hint = |text: &str| RichText::new(text).color(palette.faint);
 
+        if let Ok(plan) = &self.plan
+            && !plan.others.is_empty()
+        {
+            ui.add_space(8.0);
+            theme::note(ui, &format!("Saving also changes {}.", plan.others.join(", ")), palette.warning);
+        }
         theme::section(ui, "Host");
         theme::card(ui, |ui| {
             theme::form_row(ui, true, "Name", |ui| {
-                let name = theme::text_edit(ui, TextEdit::singleline(&mut self.edit.alias).hint_text(hint("What you type after ssh")), None, width);
+                let name = theme::text_edit(ui, TextEdit::singleline(&mut self.edit.alias).id_salt("edit-alias").hint_text(hint("What you type after ssh")), None, width);
                 if std::mem::take(&mut self.focus_name) {
                     name.request_focus();
                 }
@@ -405,7 +532,7 @@ impl HostEditor {
             theme::form_row(ui, false, "Description", |ui| {
                 theme::text_edit(
                     ui,
-                    TextEdit::multiline(&mut self.edit.description).desired_rows(1).hint_text(hint("A comment above the Host line")),
+                    TextEdit::multiline(&mut self.edit.description).id_salt("edit-description").desired_rows(1).hint_text(hint("A comment above the Host line")),
                     None,
                     width,
                 );
@@ -413,7 +540,10 @@ impl HostEditor {
             theme::form_row(ui, false, "File", |ui| {
                 let selected = display_path(&self.file);
                 egui::ComboBox::from_id_salt("host-file").width(width).selected_text(selected).show_ui(ui, |ui| {
-                    for loaded in &self.loaded {
+                    // a file read only for some hosts may not be read for this one
+                    let conditional = |path: &Path| app.hosts().files().iter().any(|file| file.path() == path && file.conditional());
+                    let current = self.existing_file();
+                    for loaded in self.loaded.iter().filter(|loaded| !conditional(&loaded.path) || loaded.path == current) {
                         ui.selectable_value(&mut self.file, loaded.path.clone(), display_path(&loaded.path));
                     }
                 });
@@ -435,7 +565,7 @@ impl HostEditor {
             for (index, (label, key, text, fallback)) in fields.into_iter().enumerate() {
                 theme::form_row(ui, index == 0, label, |ui| {
                     let placeholder = plan.and_then(|plan| inherited(plan, key)).unwrap_or_else(|| fallback.to_string());
-                    theme::text_edit(ui, TextEdit::singleline(text).hint_text(hint(&placeholder)), None, width);
+                    theme::text_edit(ui, TextEdit::singleline(text).id_salt(key).hint_text(hint(&placeholder)), None, width);
                     if let Some(plan) = plan {
                         value_notes(ui, plan, key, !text.trim().is_empty());
                     }
@@ -462,7 +592,7 @@ impl HostEditor {
             });
             theme::form_row(ui, false, "Keys", |ui| {
                 let placeholder = plan.map_or_else(String::new, inherited_keys);
-                theme::text_edit(ui, TextEdit::multiline(&mut self.edit.identity_files).desired_rows(1).hint_text(hint(&placeholder)), None, width);
+                theme::text_edit(ui, TextEdit::multiline(&mut self.edit.identity_files).id_salt("edit-keys").desired_rows(1).hint_text(hint(&placeholder)), None, width);
                 ui.checkbox(&mut self.edit.identities_only, "Only these keys, not others from the agent");
                 if let Some(plan) = plan {
                     value_notes(ui, plan, "identityfile", false);
@@ -476,7 +606,7 @@ impl HostEditor {
         theme::section(ui, "Other settings");
         theme::card(ui, |ui| {
             ui.add_space(8.0);
-            let edit = TextEdit::multiline(&mut self.edit.other)
+            let edit = TextEdit::multiline(&mut self.edit.other).id_salt("edit-other")
                 .font(egui::TextStyle::Monospace)
                 .desired_rows(4)
                 .hint_text(hint("Any other ssh_config lines for this host, e.g. ForwardAgent yes"));
@@ -539,7 +669,7 @@ fn password_row(app: &Sshore, ui: &mut Ui, (password, show_password): (&mut Stri
                 Some(title) => format!("Saved in KeePass entry \"{title}\"; type to replace"),
                 None => "Not saved; type it to save it in KeePass".into(),
             };
-            let edit = TextEdit::singleline(password).password(!*show_password).hint_text(RichText::new(placeholder).color(palette.faint));
+            let edit = TextEdit::singleline(password).id_salt("edit-password").password(!*show_password).hint_text(RichText::new(placeholder).color(palette.faint));
             let toggle = if *show_password { (Icon::EyeOff, "Hide password") } else { (Icon::Eye, "Show password") };
             if theme::text_edit_with(ui, edit, None, Some(toggle), width).1 {
                 *show_password = !*show_password;
@@ -604,6 +734,10 @@ pub(crate) struct BlockEditor {
     edit: BlockEdit,
     /// The config's hosts, to tell which the rule applies to.
     aliases: Vec<String>,
+    /// The other files, to evaluate the edit with.
+    files: Vec<Loaded>,
+    /// The config already includes itself: not this edit's fault.
+    looped_before: bool,
     plan: Result<BlockPlan, String>,
     /// What `plan` was made for.
     planned: Option<BlockEdit>,
@@ -625,12 +759,24 @@ struct BlockPlan {
 
 impl BlockEditor {
     pub(crate) fn open(hosts: &Hosts, path: &Path, header: Option<usize>) -> Result<Self, String> {
-        let loaded = Loaded::read(path)?;
+        let files = load(hosts)?;
+        let loaded = files.iter().find(|loaded| loaded.path == path).ok_or("The rule's file is no longer read; reload.")?.clone();
         let block = Self::find(&loaded.config, header)?;
         let original = BlockEdit::read(&loaded.config, block.as_ref());
         let aliases = hosts.hosts().iter().map(|host| host.alias().to_string()).collect();
-        let mut editor =
-            Self { loaded, header, edit: original.clone(), original, aliases, plan: Err(String::new()), planned: None, delete_armed: false };
+        let looped_before = include_loop(&Files { overlay: overlay(&files, &[]), ..Files::standard() }).is_some();
+        let mut editor = Self {
+            loaded,
+            header,
+            edit: original.clone(),
+            original,
+            aliases,
+            files,
+            looped_before,
+            plan: Err(String::new()),
+            planned: None,
+            delete_armed: false,
+        };
         editor.refresh();
         Ok(editor)
     }
@@ -686,7 +832,13 @@ impl BlockEditor {
                 problems.push(Problem { message: format!("{at}: {}", problem.message), ..problem });
             }
         }
-        let files = Files { overlay: vec![(self.loaded.path.clone(), config.to_text())], ..Files::standard() };
+        let index = self.files.iter().position(|loaded| loaded.path == self.loaded.path).expect("the rule's file is loaded");
+        let files = Files { overlay: overlay(&self.files, &[(index, config.clone())]), ..Files::standard() };
+        if !self.looped_before
+            && let Some(err) = include_loop(&files)
+        {
+            return Err(err);
+        }
         let mut aliases = self.aliases.clone();
         aliases.extend(patterns.into_iter().filter(|pattern| sshore_core::config::is_concrete_pattern(pattern) && !self.aliases.contains(pattern)));
         let line = if self.header.is_some() { at + 1 } else { 0 };
@@ -713,7 +865,11 @@ impl BlockEditor {
 
     fn delete(&mut self) -> Result<Saved, String> {
         let Some(block) = Self::find(&self.loaded.config, self.header)? else { return Ok(Saved { select: None }) };
-        self.loaded.write(&edit::remove_block(&self.loaded.config, &block))?;
+        let removed = edit::remove_block(&self.loaded.config, &block);
+        if let Some(err) = breaks(&self.loaded.config, &removed) {
+            return Err(format!("Not deleted: ssh would then refuse the config at {err}"));
+        }
+        self.loaded.write(&removed)?;
         Ok(Saved { select: Some(Selection::File(self.loaded.path.clone())) })
     }
 
@@ -727,11 +883,11 @@ impl BlockEditor {
         theme::card(ui, |ui| {
             if self.header.is_some() {
                 theme::form_row(ui, true, "Applies where", |ui| {
-                    let edit = TextEdit::singleline(&mut self.edit.header).font(egui::TextStyle::Monospace).hint_text(hint("Host *.example.com"));
+                    let edit = TextEdit::singleline(&mut self.edit.header).id_salt("edit-header").font(egui::TextStyle::Monospace).hint_text(hint("Host *.example.com"));
                     theme::text_edit(ui, edit, None, width);
                 });
                 theme::form_row(ui, false, "Description", |ui| {
-                    let edit = TextEdit::multiline(&mut self.edit.description).desired_rows(1).hint_text(hint("A comment above the line"));
+                    let edit = TextEdit::multiline(&mut self.edit.description).id_salt("edit-description").desired_rows(1).hint_text(hint("A comment above the line"));
                     theme::text_edit(ui, edit, None, width);
                 });
             }
@@ -761,7 +917,7 @@ impl BlockEditor {
         theme::section(ui, "Settings");
         theme::card(ui, |ui| {
             ui.add_space(8.0);
-            let edit = TextEdit::multiline(&mut self.edit.body)
+            let edit = TextEdit::multiline(&mut self.edit.body).id_salt("edit-body")
                 .font(egui::TextStyle::Monospace)
                 .desired_rows(6)
                 .hint_text(hint("ssh_config lines, e.g. ServerAliveInterval 30"));
@@ -803,6 +959,9 @@ pub(crate) struct FileEditor {
     problems: Vec<Problem>,
     /// A problem ssh would refuse that the file did not have: saving would break every connection.
     blocking: bool,
+    /// An include loop the text makes, which ssh refuses.
+    looped: Option<String>,
+    looped_before: bool,
     /// The text `problems` are for.
     checked: String,
 }
@@ -812,14 +971,19 @@ impl FileEditor {
         let loaded = Loaded::read(path)?;
         let text = loaded.config.to_text();
         let problems = edit::check(&loaded.config);
-        Ok(Self { checked: text.clone(), text, loaded, problems, blocking: false })
+        let looped_before = include_loop(&Files::standard()).is_some();
+        Ok(Self { checked: text.clone(), text, loaded, problems, blocking: false, looped: None, looped_before })
     }
 
     fn recheck(&mut self) {
         if self.checked != self.text {
             let config = ConfigFile::parse(&self.text);
             self.problems = edit::check(&config);
-            self.blocking = edit::new_problems(&self.loaded.config, &config).iter().any(|problem| problem.fatal);
+            self.looped = match self.looped_before {
+                true => None,
+                false => include_loop(&Files { overlay: vec![(self.loaded.path.clone(), config.to_text())], ..Files::standard() }),
+            };
+            self.blocking = self.looped.is_some() || edit::new_problems(&self.loaded.config, &config).iter().any(|problem| problem.fatal);
             self.checked = self.text.clone();
         }
     }
@@ -838,6 +1002,9 @@ impl FileEditor {
         let palette = theme::palette(ui);
         ui.add_space(12.0);
         // above the text, so they stay in sight in a long file
+        if let Some(err) = &self.looped {
+            theme::note(ui, err, palette.danger);
+        }
         for problem in &self.problems {
             let color = if problem.fatal { palette.danger } else { palette.warning };
             theme::note(ui, &format!("Line {}: {}", problem.line + 1, problem.message), color);
@@ -845,7 +1012,7 @@ impl FileEditor {
         if !self.problems.is_empty() {
             ui.add_space(6.0);
         }
-        let edit = TextEdit::multiline(&mut self.text).font(egui::TextStyle::Monospace).code_editor().desired_rows(24);
+        let edit = TextEdit::multiline(&mut self.text).id_salt("edit-file").font(egui::TextStyle::Monospace).code_editor().desired_rows(24);
         theme::text_edit(ui, edit, None, ui.available_width());
     }
 }

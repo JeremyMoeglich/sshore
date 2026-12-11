@@ -54,6 +54,30 @@ impl Line {
         }
     }
 
+    /// A directive's trailing comment: from an unquoted argument starting with `#` to the end.
+    pub fn comment(&self) -> Option<&str> {
+        if !matches!(self.kind, LineKind::Directive { .. }) {
+            return None;
+        }
+        let mut quote: Option<char> = None;
+        let mut previous = ' ';
+        let mut escaped = false;
+        for (index, c) in self.text.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' | '\'' if quote == Some(c) => quote = None,
+                '"' | '\'' if quote.is_none() => quote = Some(c),
+                '#' if quote.is_none() && matches!(previous, ' ' | '\t' | '=') && !self.text[..index].trim().is_empty() => {
+                    return Some(self.text[index..].trim_end());
+                }
+                _ => {}
+            }
+            previous = c;
+        }
+        None
+    }
+
     /// A directive with an unterminated quote, which ssh refuses.
     pub fn unterminated_quote(&self) -> bool {
         matches!(self.kind, LineKind::Directive { .. }) && split_args(split_keyword(self.text.trim()).1).is_err()

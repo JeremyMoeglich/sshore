@@ -13,6 +13,8 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 pub struct SourceFile {
     path: PathBuf,
     config: ConfigFile,
+    /// Included inside a block that does not apply to every host.
+    conditional: bool,
 }
 
 impl SourceFile {
@@ -22,6 +24,11 @@ impl SourceFile {
 
     pub fn config(&self) -> &ConfigFile {
         &self.config
+    }
+
+    /// Read only where the block that includes it applies.
+    pub fn conditional(&self) -> bool {
+        self.conditional
     }
 }
 
@@ -84,7 +91,7 @@ impl Hosts {
         let mut hosts = Self::default();
         if path.exists() {
             let base = path.parent().unwrap_or(Path::new(""));
-            hosts.read_file(path, base, 0, &mut HashSet::new(), &mut HashSet::new());
+            hosts.read_file(path, base, &[], &mut HashSet::new(), &mut HashSet::new());
         }
         hosts
     }
@@ -116,14 +123,10 @@ impl Hosts {
         self.hosts.iter().find(|host| host.alias == alias)
     }
 
-    fn read_file(
-        &mut self,
-        path: &Path,
-        base: &Path,
-        depth: usize,
-        visited: &mut HashSet<PathBuf>,
-        seen_aliases: &mut HashSet<String>,
-    ) {
+    /// Reads `path` inside the blocks of `scope` that include it: their `Host` patterns, or
+    /// `None` for a `Match`, which is not decided here.
+    fn read_file(&mut self, path: &Path, base: &Path, scope: &[Option<Vec<String>>], visited: &mut HashSet<PathBuf>, seen_aliases: &mut HashSet<String>) {
+        let depth = scope.len();
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if !visited.insert(canonical) {
             return;
@@ -134,7 +137,8 @@ impl Hosts {
             Err(err) => return self.errors.push(format!("{}: {err}", path.display())),
         };
         let file = self.files.len();
-        self.files.push(SourceFile { path: path.to_path_buf(), config: config.clone() });
+        let conditional = scope.iter().any(|patterns| patterns.as_deref() != Some(&["*".to_string()][..]));
+        self.files.push(SourceFile { path: path.to_path_buf(), config: config.clone(), conditional });
         self.entries.push(Entry::File { file, depth });
 
         // Walk lines in order so includes and hosts interleave the way ssh reads them.
@@ -145,8 +149,10 @@ impl Hosts {
             if let Some(block) = blocks.iter().find(|block| block.header() == index) {
                 current = Some(block);
                 let before = self.hosts.len();
+                // a host defined in an included file is defined only if the including blocks apply to it
+                let reachable = |alias: &str| scope.iter().all(|patterns| patterns.as_ref().is_some_and(|patterns| effective::host_matches(alias, patterns)));
                 for pattern in block.host_patterns(&config).unwrap_or_default() {
-                    if is_concrete_pattern(pattern) && seen_aliases.insert(pattern.clone()) {
+                    if is_concrete_pattern(pattern) && reachable(pattern) && seen_aliases.insert(pattern.clone()) {
                         self.entries.push(Entry::Host { host: self.hosts.len(), depth });
                         self.hosts.push(Host { alias: pattern.clone(), file, block: block.clone() });
                     }
@@ -168,8 +174,14 @@ impl Hosts {
                 self.errors.push(format!("{}: includes nested too deeply", path.display()));
                 continue;
             }
+            let mut inner = scope.to_vec();
+            inner.push(match current {
+                Some(block) if !block.matches_all(&config) => block.host_patterns(&config).map(<[String]>::to_vec),
+                // everywhere
+                _ => Some(vec!["*".to_string()]),
+            });
             for included in include_paths(args, base) {
-                self.read_file(&included, base, depth + 1, visited, seen_aliases);
+                self.read_file(&included, base, &inner, visited, seen_aliases);
             }
         }
     }
@@ -199,7 +211,10 @@ mod tests {
 
         let hosts = Hosts::load_from(&main);
         let aliases: Vec<_> = hosts.hosts().iter().map(Host::alias).collect();
-        assert_eq!(aliases, ["first", "from-a", "dup", "from-b", "last", "conditional"]);
+        // `conditional` is defined in a file only `Host dup last` includes, which never applies to it
+        assert_eq!(aliases, ["first", "from-a", "dup", "from-b", "last"]);
+        assert!(hosts.files().iter().find(|file| file.path().ends_with("skipped.conf")).unwrap().conditional());
+        assert!(!hosts.files().iter().find(|file| file.path().ends_with("a.conf")).unwrap().conditional());
         // files nest where they are included; blocks naming no new host are rules
         let rows: Vec<String> = hosts
             .entries()
@@ -217,7 +232,7 @@ mod tests {
             rows,
             [
                 "0 file config", "0 host first", "0 rule Host *", "1 file a.conf", "1 host from-a", "1 host dup", "1 file b.conf", "1 host from-b",
-                "0 host last", "1 file skipped.conf", "1 host conditional",
+                "0 host last", "1 file skipped.conf", "1 rule Host conditional",
             ]
         );
         let dup = hosts.find("dup").unwrap();

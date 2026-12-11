@@ -22,7 +22,7 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 
 /// Keywords whose values add up instead of the first one winning.
 const ACCUMULATING: &[&str] =
-    &["identityfile", "certificatefile", "localforward", "remoteforward", "dynamicforward", "sendenv", "setenv"];
+    &["identityfile", "certificatefile", "localforward", "remoteforward", "dynamicforward", "sendenv"];
 
 /// Old keyword names ssh still accepts, and their current names.
 const ALIASES: &[(&str, &str)] = &[
@@ -224,8 +224,11 @@ impl Effective {
         &self.shadowed
     }
 
-    /// The value that decided `value`'s setting instead of it.
+    /// The value that decided `value`'s setting instead of it; none for settings that add up.
     pub fn winner(&self, value: &Value) -> Option<&Value> {
+        if ACCUMULATING.contains(&value.key.as_str()) {
+            return None;
+        }
         self.values.iter().find(|winner| slot(&winner.key) == slot(&value.key))
     }
 
@@ -427,6 +430,16 @@ impl Walk {
                 self.section(Section { file: path.to_path_buf(), line: index + 1, end: end_after(index + 1), header, condition });
                 continue;
             }
+            if key == "include" && matches!(applies, Applies::No) {
+                if depth >= MAX_INCLUDE_DEPTH {
+                    self.error(format!("{}: includes nested too deeply", path.display()));
+                    continue;
+                }
+                for included in include_paths(args, base) {
+                    self.scan(files, &included, base, depth + 1);
+                }
+                continue;
+            }
             let conditions: Vec<String> = match &applies {
                 Applies::No => continue,
                 Applies::Yes => conditions.to_vec(),
@@ -459,10 +472,13 @@ impl Walk {
         if !accumulates && self.effective.values.iter().any(|decided| slot(&decided.key) == slot(&value.key)) {
             // the second reading meets the values of the first again
             let known = self.effective.values.iter().chain(&self.effective.shadowed).any(|known| known.source == value.source);
-            if conditions.is_empty() && !known {
+            if !known {
                 self.effective.shadowed.push(value);
             }
             return;
+        }
+        if conditions.is_empty() && value.key == "sendenv" && self.effective.values.iter().all(|known| known.source != value.source) {
+            self.remove_sent(&value);
         }
         if conditions.is_empty() {
             self.effective.values.push(value);
@@ -474,10 +490,48 @@ impl Walk {
         }
     }
 
-    /// Records a section once: the second reading meets it again.
+    /// `SendEnv -pattern` takes the names it matches out of the earlier `SendEnv`s; one left
+    /// without names no longer counts.
+    fn remove_sent(&mut self, value: &Value) {
+        let removed: Vec<&str> = value.args.iter().filter_map(|arg| arg.strip_prefix('-')).collect();
+        if removed.is_empty() {
+            return;
+        }
+        for earlier in self.effective.values.iter_mut().filter(|earlier| earlier.key == "sendenv") {
+            earlier.args.retain(|name| name.starts_with('-') || !removed.iter().any(|pattern| glob_match(name, pattern)));
+        }
+        let (emptied, kept): (Vec<Value>, Vec<Value>) = std::mem::take(&mut self.effective.values).into_iter().partition(|earlier| earlier.args.is_empty());
+        self.effective.values = kept;
+        self.effective.shadowed.extend(emptied);
+    }
+
+    /// Records a section once: the second reading meets it again. A file read again
+    /// unconditionally (included twice) no longer depends on the first reading's condition.
     fn section(&mut self, section: Section) {
-        if !self.effective.sections.iter().any(|known| known.file == section.file && known.line == section.line) {
-            self.effective.sections.push(section);
+        match self.effective.sections.iter_mut().find(|known| known.file == section.file && known.line == section.line) {
+            Some(known) if section.condition.is_none() => known.condition = None,
+            Some(_) => {}
+            None => self.effective.sections.push(section),
+        }
+    }
+
+    /// ssh parses files included in blocks that do not apply as well: a `Match final` there still
+    /// asks for the second reading, and nesting too deep still fails.
+    fn scan(&mut self, files: &Files, path: &Path, base: &Path, depth: usize) {
+        let Ok(Ok(text)) = files.read(path).map(String::from_utf8) else { return };
+        for line in ConfigFile::parse(&text).lines() {
+            let Some((keyword, args)) = line.directive() else { continue };
+            if keyword.eq_ignore_ascii_case("match") {
+                self.want_final |= args.iter().any(|arg| arg.eq_ignore_ascii_case("final"));
+            } else if keyword.eq_ignore_ascii_case("include") {
+                if depth >= MAX_INCLUDE_DEPTH {
+                    self.error(format!("{}: includes nested too deeply", path.display()));
+                    continue;
+                }
+                for included in include_paths(args, base) {
+                    self.scan(files, &included, base, depth + 1);
+                }
+            }
         }
     }
 
@@ -807,6 +861,8 @@ mod tests {
         ("Host MyBox\n  User upper\nHost my?ox\n  User lower\nHost *x*\n  Port 2121\n", &["MyBox", "mybox", "box"]),
         // Match negation and pattern lists
         ("Match !host a,b\n  User notab\nMatch host a,!b\n  Port 1111\n", &["a", "b", "c"]),
+        // the first SetEnv wins whole; SendEnv -pattern removes names sent earlier
+        ("Host a\n  SetEnv TOP=1 X=2\n  SendEnv LANG TEST FOO\nHost *\n  SetEnv BOTTOM=2\n  SendEnv -TEST -F* BAR\n", &["a", "b"]),
     ];
 
     #[test]
@@ -875,8 +931,27 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect();
-        assert_eq!(lost, [("deploy".to_string(), 4), ("2202".to_string(), 7), ("22".to_string(), 13)]);
+        // a conditional value loses as well
+        assert_eq!(lost, [("deploy".to_string(), 4), ("2202".to_string(), 7), ("1".to_string(), 9), ("22".to_string(), 13)]);
         assert!(effective.sections()[1].contains(&effective.winner(&effective.shadowed()[1]).unwrap().source));
+    }
+
+    #[test]
+    fn parses_includes_of_blocks_that_do_not_apply() {
+        let dir = Dir::new("inactive");
+        dir.write("final.conf", "Match final all\n");
+        dir.write("loop.conf", "Include {dir}/loop.conf\n");
+        let config = dir.write("config", "Host gate\n  Include {dir}/final.conf\nHost a\n  HostName b\nHost b\n  User second-pass\n");
+        // the Match final in the file only `gate` includes still asks for the second reading
+        assert_eq!(evaluate(Destination::host("a"), &files(&config)).user(), "second-pass");
+        let config = dir.write("config2", "Host gate\n  Include {dir}/loop.conf\n");
+        assert!(evaluate(Destination::host("a"), &files(&config)).errors().iter().any(|err| err.contains("nested too deeply")));
+        // a file included again unconditionally applies unconditionally
+        dir.write("user.conf", "User guaranteed\n");
+        let config = dir.write("config3", "Match exec false\n  Include {dir}/user.conf\nHost *\n  Include {dir}/user.conf\n");
+        let effective = evaluate(Destination::host("a"), &files(&config));
+        assert_eq!(effective.user(), "guaranteed");
+        assert!(effective.sections().iter().filter(|section| section.file.ends_with("user.conf")).all(|section| section.condition.is_none()));
     }
 
     #[test]
@@ -956,6 +1031,9 @@ mod tests {
                 assert_eq!(ssh("port"), [ours.port()], "{context}");
                 assert_eq!(ssh("proxyjump"), ours.get("proxyjump").filter(|v| v.first() != "none").map(Value::text).into_iter().collect::<Vec<_>>(), "{context}");
                 assert_eq!(ssh("proxycommand"), ours.get("proxycommand").map(Value::text).into_iter().collect::<Vec<_>>(), "{context}");
+                let sent: Vec<String> = ours.all("sendenv").flat_map(|value| value.args.clone()).filter(|name| !name.starts_with('-')).collect();
+                assert_eq!(ssh("sendenv"), sent, "{context}");
+                assert_eq!(ssh("setenv"), ours.get("setenv").map(|value| value.args.clone()).unwrap_or_default(), "{context}");
                 let configured: Vec<String> = ours.all("identityfile").map(Value::text).collect();
                 if !configured.is_empty() {
                     assert_eq!(ssh("identityfile"), configured, "{context}");

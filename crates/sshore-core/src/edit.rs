@@ -169,7 +169,7 @@ impl HostEdit {
         match existing {
             Some((file, block)) => {
                 let header = &file.lines()[block.header()];
-                let (keyword, patterns) = header.directive().expect("a block header is a directive");
+                let (_, patterns) = header.directive().expect("a block header is a directive");
                 if self.alias == original.alias && !(alone && patterns.len() > 1) {
                     out.push(header.clone());
                 } else {
@@ -177,8 +177,7 @@ impl HostEdit {
                         true => vec![self.alias.as_str()],
                         false => patterns.iter().map(|pattern| if *pattern == original.alias { self.alias.as_str() } else { pattern.as_str() }).collect(),
                     };
-                    let indent = indentation(header.text());
-                    out.push(Line::parse(&format!("{indent}{keyword} {}", patterns.iter().map(|pattern| quote(pattern)).collect::<Vec<_>>().join(" "))));
+                    out.push(header_with(header, &patterns));
                 }
             }
             None => out.push(Line::parse(&format!("Host {}", quote(&self.alias)))),
@@ -223,6 +222,14 @@ impl HostEdit {
         out.extend(other.unwrap_or_default());
         out
     }
+}
+
+/// `header` naming `patterns` instead, keeping its keyword, indentation and trailing comment.
+fn header_with(header: &Line, patterns: &[&str]) -> Line {
+    let (keyword, _) = header.directive().expect("a block header is a directive");
+    let patterns: Vec<String> = patterns.iter().map(|pattern| quote(pattern)).collect();
+    let comment = header.comment().map(|comment| format!(" {comment}")).unwrap_or_default();
+    Line::parse(&format!("{}{keyword} {}{comment}", indentation(header.text()), patterns.join(" ")))
 }
 
 fn is_header(line: &Line) -> bool {
@@ -323,7 +330,11 @@ pub fn split_host(file: &ConfigFile, block: &Block, original: &HostEdit, edit: &
 /// Whether the host can leave its block: the patterns staying behind must not match it, or their
 /// settings would still apply to it.
 fn separable(file: &ConfigFile, block: &Block, original: &HostEdit, edit: &HostEdit) -> Result<(), String> {
-    let rest: Vec<String> = block.host_patterns(file).unwrap_or_default().iter().filter(|pattern| **pattern != original.alias).cloned().collect();
+    let patterns = block.host_patterns(file).unwrap_or_default();
+    if !host_matches(&original.alias, patterns) {
+        return Err(format!("Its Host line ({}) does not apply to {}; edit the file to change it.", patterns.join(" "), original.alias));
+    }
+    let rest: Vec<String> = patterns.iter().filter(|pattern| **pattern != original.alias).cloned().collect();
     if !rest.is_empty() && host_matches(edit.alias.trim(), &rest) {
         return Err(format!(
             "The rest of its Host line ({}) also matches {}, so those settings would still apply to it; edit the file to separate them.",
@@ -341,9 +352,8 @@ pub fn remove_host(file: &ConfigFile, block: &Block, alias: &str) -> ConfigFile 
     let patterns = block.host_patterns(file).unwrap_or_default();
     let rest: Vec<String> = patterns.iter().filter(|pattern| *pattern != alias).map(|pattern| quote(pattern)).collect();
     if !rest.is_empty() {
-        let header = &lines[block.header()];
-        let (keyword, _) = header.directive().expect("a block header is a directive");
-        lines[block.header()] = Line::parse(&format!("{}{keyword} {}", indentation(header.text()), rest.join(" ")));
+        let rest: Vec<&str> = patterns.iter().filter(|pattern| *pattern != alias).map(String::as_str).collect();
+        lines[block.header()] = header_with(&lines[block.header()], &rest);
         return ConfigFile::from_lines(lines);
     }
     remove_range(lines, host_range(file, block))
@@ -918,6 +928,16 @@ Host *
         let edit = HostEdit { alias: "app.lan".into(), ..original.clone() };
         assert!(split_host(&file, &shared, &original, &edit).is_err());
         assert!(split_host(&file, &shared, &original, &original).is_ok());
+        // a line excluding the host does not apply to it in the first place
+        let file = ConfigFile::parse("Host a b !a\n  User restricted\n");
+        let shared = block(&file, "a");
+        let original = HostEdit::read(&file, &shared, "a");
+        assert!(split_host(&file, &shared, &original, &original).is_err());
+        // a comment on the Host line stays on both
+        let file = ConfigFile::parse("Host a b # shared\n  User x\n");
+        let shared = block(&file, "a");
+        let original = HostEdit::read(&file, &shared, "a");
+        assert_eq!(split_host(&file, &shared, &original, &original).unwrap().0.to_text(), "Host a # shared\n  User x\n\nHost b # shared\n  User x\n");
     }
 
     #[test]

@@ -468,7 +468,8 @@ impl Sshore {
             return;
         }
         let pressed = |key| ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key));
-        let entries: Vec<Selection> = self.visible_entries().into_iter().map(|row| row.selection).collect();
+        // a continued file's row repeats one above: the arrows skip it
+        let entries: Vec<Selection> = self.visible_entries().into_iter().filter(|row| !row.continued).map(|row| row.selection).collect();
         if ctx.memory(|memory| memory.has_focus(search_id())) {
             if pressed(Key::ArrowDown)
                 && let Some(first) = entries.first()
@@ -528,6 +529,8 @@ impl Sshore {
             Some(Selection::Host(alias)) => self.hosts.find(alias).map(|host| self.hosts.files()[host.file()].path().to_path_buf()),
             None => None,
         };
+        // a file read only for some hosts may not be read for the new one
+        let file = file.filter(|path| self.hosts.file_index(path).is_none_or(|index| !self.hosts.files()[index].conditional()));
         let Some(file) = file.or_else(|| self.hosts.files().first().map(|file| file.path().to_path_buf())).or_else(effective::user_config) else { return };
         if !file.exists() {
             // the first host: ssh's config does not exist yet
@@ -572,6 +575,11 @@ impl Sshore {
     /// Re-reads the ssh config (and the store's state), keeping the selection where it still
     /// exists.
     pub(crate) fn reload_quietly(&mut self) {
+        // a rule is selected by its line; after a change elsewhere it is found by its header
+        let rule = match &self.selected {
+            Some(Selection::Rule(path, header)) => self.rule_block(path, *header).map(|(config, block)| (path.clone(), rule_label(&config, block.as_ref()))),
+            _ => None,
+        };
         self.hosts = Hosts::load();
         // otherwise shown only while nothing is selected
         for err in self.hosts.errors() {
@@ -585,7 +593,17 @@ impl Sshore {
         match self.selected.clone() {
             Some(Selection::Host(alias)) if self.hosts.find(&alias).is_some() => self.select_host(alias),
             Some(Selection::File(path)) if self.hosts.file_index(&path).is_some() => {}
-            Some(Selection::Rule(path, header)) if self.rule_block(&path, header).is_some() => {}
+            Some(Selection::Rule(path, header)) => {
+                let (_, label) = rule.expect("a selected rule has a label");
+                let same = |header: Option<usize>| self.rule_block(&path, header).is_some_and(|(config, block)| rule_label(&config, block.as_ref()) == label);
+                let found = match same(header) {
+                    true => Some(header),
+                    false => self.rule_block(&path, None).and_then(|(config, _)| {
+                        config.blocks().iter().map(|block| Some(block.header())).find(|header| same(*header))
+                    }),
+                };
+                self.selected = found.map(|header| Selection::Rule(path, header));
+            }
             _ => self.selected = None,
         }
     }
@@ -1290,26 +1308,27 @@ fn section_lines(effective: &Effective, section: &Section, alias: &str, brief: b
             .iter()
             .map(|value| match effective.winner(value) {
                 Some(winner) => format!("{} ({} first)", value.keyword, source_label(&winner.source)),
-                None => value.keyword.clone(),
+                None => format!("{} (removed later)", value.keyword),
             })
             .collect();
         earlier.join(", ")
     };
     match (sets.is_empty(), would.is_empty()) {
         (false, _) if brief && lost.is_empty() => lines.push(muted("Uses all of it".into())),
-        (false, _) if brief => lines.push(muted(format!("Uses all but what is set earlier: {}", earlier()))),
-        (true, false) if brief => lines.push(muted("Would use all of it".into())),
-        (true, true) if brief && !lost.is_empty() => lines.push(muted(format!("Uses none of it, all is set earlier: {}", earlier()))),
+        (false, _) if brief => lines.push(muted(format!("Uses all but {}", earlier()))),
+        (true, false) if brief && lost.is_empty() => lines.push(muted("Would use all of it".into())),
+        (true, false) if brief => lines.push(muted(format!("Would use all but {}", earlier()))),
+        (true, true) if brief && !lost.is_empty() => lines.push(muted(format!("Uses none of it: {}", earlier()))),
         (false, _) => lines.push(muted(format!("Sets {}", keywords(sets)))),
         (true, false) => lines.push(muted(format!("Would set {}", keywords(would)))),
         (true, true) if lost.is_empty() => lines.push(muted("Sets nothing".into())),
-        (true, true) => lines.push(muted("Sets nothing: all of it is set earlier".into())),
+        (true, true) => lines.push(muted("Sets nothing that is used".into())),
     }
     if !over.is_empty() {
         lines.push(muted(format!("Wins over {alias}'s own {}, which comes later", keywords(over))));
     }
     if !lost.is_empty() && !brief {
-        lines.push(muted(format!("Not used, set earlier: {}", earlier())));
+        lines.push(muted(format!("Not used: {}", earlier())));
     }
     if let Some(condition) = &section.condition {
         lines.push(muted(format!("Only if {condition}")));
