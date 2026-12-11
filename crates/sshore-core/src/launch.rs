@@ -36,14 +36,38 @@ fn own_executable() -> Result<PathBuf, String> {
     Ok(exe)
 }
 
-/// Opens `file` in the editor from the settings, or the system's default application for it.
-pub fn open_in_editor(file: &Path, settings: &Settings) -> Result<(), String> {
-    let file = [file.as_os_str().to_os_string()];
+/// Opens `file` in the editor from the settings, at `line` (from 1) where its command says how
+/// (`{line}`), or in the system's default application for it.
+pub fn open_in_editor(file: &Path, line: Option<usize>, settings: &Settings) -> Result<(), String> {
     let mut command = match settings.editor.trim() {
-        "" => platform_opener(&file),
-        template => from_template(template, "{file}", &file),
+        "" => platform_opener(&[file.as_os_str().to_os_string()]),
+        template => editor_command(template, file, line.unwrap_or(1)),
     };
     spawn_detached(&mut command)
+}
+
+/// `code --goto {file}:{line}`: whitespace-separated words, in which `{file}` and `{line}` are
+/// replaced; the file is appended when the template does not place it.
+fn editor_command(template: &str, file: &Path, line: usize) -> Command {
+    let mut words = template.split_whitespace();
+    let mut command = Command::new(words.next().unwrap_or_default());
+    let mut placed = false;
+    for word in words {
+        let mut arg = OsString::new();
+        let mut rest = word.replace("{line}", &line.to_string());
+        while let Some(at) = rest.find("{file}") {
+            arg.push(&rest[..at]);
+            arg.push(file.as_os_str());
+            rest = rest[at + "{file}".len()..].to_string();
+            placed = true;
+        }
+        arg.push(rest);
+        command.arg(arg);
+    }
+    if !placed {
+        command.arg(file);
+    }
+    command
 }
 
 fn terminal_command(cmd: &[OsString], settings: &Settings) -> Result<Command, String> {
@@ -154,4 +178,17 @@ fn spawn_detached(command: &mut Command) -> Result<(), String> {
     // Reap it when it exits so it does not linger as a zombie while sshore runs.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_command_places_file_and_line() {
+        let args = |command: &Command| command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let file = Path::new("/home/me/.ssh/config");
+        assert_eq!(args(&editor_command("code --goto {file}:{line}", file, 12)), ["--goto", "/home/me/.ssh/config:12"]);
+        assert_eq!(args(&editor_command("kate --line {line}", file, 3)), ["--line", "3", "/home/me/.ssh/config"]);
+    }
 }

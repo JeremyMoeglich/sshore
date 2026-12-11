@@ -522,6 +522,23 @@ pub fn save_block(file: &ConfigFile, block: Option<&Block>, original: &BlockEdit
     (ConfigFile::from_lines(lines), at)
 }
 
+/// `file` with a new block from `edit` at its end, where values found earlier win over its own.
+/// Returns the new file and the line of the block's header.
+pub fn add_block(file: &ConfigFile, edit: &BlockEdit) -> (ConfigFile, usize) {
+    let mut lines = file.lines().to_vec();
+    while lines.last().is_some_and(is_blank) {
+        lines.pop();
+    }
+    if !lines.is_empty() {
+        lines.push(Line::parse(""));
+    }
+    lines.extend(edit.description.trim_end().lines().map(|line| Line::parse(format!("# {}", line.trim_end()).trim_end())));
+    let header = lines.len();
+    lines.push(Line::parse(edit.header.trim()));
+    lines.extend(edit.body.trim_end().lines().map(|line| if line.trim().is_empty() { Line::parse("") } else { Line::parse(&format!("  {}", line.trim())) }));
+    (ConfigFile::from_lines(lines), header)
+}
+
 /// Something ssh would object to, at a line (counted from 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -958,6 +975,16 @@ Host *
         let (saved, _) = save_block(&file, None, &top, &BlockEdit { body: "Include conf.d/*.conf\nUser me".into(), ..top.clone() });
         assert!(saved.to_text().starts_with("Include conf.d/*.conf\nUser me\n\n# Production app\n"), "{}", saved.to_text());
         assert_eq!(remove_block(&file, &rule).to_text(), SAMPLE.replace("\n# defaults for all\nHost *\n  ServerAliveInterval 30\n", ""));
+    }
+
+    #[test]
+    fn adds_rules_at_the_end() {
+        let file = ConfigFile::parse("Host a\n  User x\n\n");
+        let edit = BlockEdit { description: "office".into(), header: "Match host *.lan".into(), body: "User admin\n\nPort 2200".into() };
+        let (added, at) = add_block(&file, &edit);
+        assert_eq!(added.to_text(), "Host a\n  User x\n\n# office\nMatch host *.lan\n  User admin\n\n  Port 2200\n");
+        assert_eq!(added.lines()[at].text(), "Match host *.lan");
+        assert_eq!(add_block(&ConfigFile::parse(""), &BlockEdit { header: "Host *".into(), ..BlockEdit::default() }).0.to_text(), "Host *\n");
     }
 
     #[test]

@@ -27,11 +27,10 @@ pub enum Icon {
     Plus,
     Trash,
     /// A rule: settings for hosts matching a pattern or condition.
-    Asterisk,
     Split,
 }
 
-const COUNT: usize = 19;
+const COUNT: usize = 18;
 
 impl Icon {
     fn svg(self) -> &'static str {
@@ -53,7 +52,6 @@ impl Icon {
             Self::Check => include_str!("../assets/icons/check.svg"),
             Self::Plus => include_str!("../assets/icons/plus.svg"),
             Self::Trash => include_str!("../assets/icons/trash-2.svg"),
-            Self::Asterisk => include_str!("../assets/icons/asterisk.svg"),
             Self::Split => include_str!("../assets/icons/split.svg"),
         }
     }

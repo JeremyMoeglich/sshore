@@ -1,6 +1,8 @@
 mod app;
-mod editor;
+mod file_page;
+mod host_page;
 mod icons;
+mod page;
 mod store_dialog;
 mod theme;
 
