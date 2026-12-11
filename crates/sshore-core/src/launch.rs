@@ -132,6 +132,7 @@ fn terminal_args(name: &str) -> &'static [&'static str] {
     }
 }
 
+#[cfg(not(windows))]
 fn find_in_path(program: &str) -> Option<PathBuf> {
     let program = Path::new(program);
     if program.components().count() > 1 {

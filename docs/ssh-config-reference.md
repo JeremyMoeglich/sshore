@@ -41,7 +41,7 @@ Every keyword is at least **Raw**. A lossless tree means sshore never needs to u
 - Leading and trailing whitespace is ignored, and indentation has no meaning. A directive under `Host a` belongs to it whether or not it is indented. **(verified)**
 - CRLF line endings work. **(verified)**
 - A **UTF-8 BOM is fatal**: `Bad configuration option: \357\273\277host`. **(verified)** Older Notepad wrote a BOM, and Windows PowerShell 5.1 `>`/`Out-File` writes UTF-16 with a BOM, which ssh cannot read at all. sshore should detect both on read and never write either.
-- An unknown keyword is fatal: `terminating, 1 bad configuration options`. **(verified)** This happens **even under a `Host` that doesn't match and inside a conditional `Include`**, because inactive blocks are still parsed. It breaks every ssh invocation, not just one host. `IgnoreUnknown pattern,…` covers unknown *keywords* that appear after it. It does not cover unknown values or unknown `Match` criteria.
+- An unknown keyword is fatal: `terminating, 1 bad configuration options`. **(verified)** This happens **even under a `Host` that doesn't match and inside a conditional `Include`**, because inactive blocks are still parsed. It breaks every ssh invocation, not just one host. `IgnoreUnknown pattern,…` covers unknown *keywords* that appear after it, and only where it applies: in a block that does not match, it has no effect. **(verified)** It does not cover unknown values or unknown `Match` criteria.
 - Removed keywords split two ways. Some are ignored silently (`Protocol`, `UseRoaming`). Others log `Unsupported option` and continue (`RSAAuthentication`). **(verified)**
 - Invalid values are fatal, for example `Bad port '70000'`. **(verified)**
 
@@ -365,9 +365,9 @@ Reject everything else, specifically:
   - quote values that contain spaces;
   - **no trailing comments** (older versions read them as part of the value, see §5).
 - **File format:** LF line endings, **no BOM**, and mode 0600 for new files.
-- **Where new blocks go:** before the first wildcard or `Match` block, so they are not shadowed. Never inside an `Include`d file's conditional region.
+- **Where new blocks go (implemented):** before the first `Match` block or `Host` pattern that matches the new name, else before the trailing blocks that name no host, so they are not shadowed. A moved host takes its lines along unchanged, except what was edited.
 - **Version gate:** check every keyword, value and `Match` criterion sshore writes against the version floor of the clients that will read the file (§5). An unsupported one breaks *all* hosts on that machine, not just the edited one.
-- **Safe writes (implemented):** problems ssh would refuse (bad `Port`, unknown `Match` criteria, missing values) block saving; unknown keywords warn, since vendor builds add their own. A file changed on disk since editing began is not overwritten; writes go through symlinks, keep the file's permissions, replace it atomically, and keep the previous content in sshore's data directory (`config-backups`, newest 10 per file).
+- **Safe writes (implemented):** a save that adds something ssh would refuse (unknown keyword, bad value, extra arguments, unclosed quote, bad `Match`) anywhere in the files it writes is blocked; problems the files already had are shown but do not block. The rules are tested against the installed ssh. A file changed on disk since editing began is not overwritten, and a move checks both files before writing either. Writes go through symlinks, keep the file's permissions (on Windows its ACL, through `ReplaceFileW`), replace it atomically, and keep the previous content in sshore's data directory (`config-backups`, newest 10 per file).
 
 ### 3.7 Things ssh_config cannot express
 These need sshore metadata or sshore settings:

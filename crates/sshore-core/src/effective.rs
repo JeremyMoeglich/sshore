@@ -425,22 +425,8 @@ impl Walk {
         }
     }
 
-    /// `Host`: any pattern matches the host as typed (case-sensitive) and no negated one does.
     fn host_matches(&self, patterns: &[String]) -> Applies {
-        let mut matched = false;
-        for pattern in patterns {
-            let (negated, pattern) = match pattern.strip_prefix('!') {
-                Some(pattern) => (true, pattern),
-                None => (false, pattern.as_str()),
-            };
-            if glob_match(&self.host, pattern) {
-                if negated {
-                    return Applies::No;
-                }
-                matched = true;
-            }
-        }
-        if matched { Applies::Yes } else { Applies::No }
+        if host_matches(&self.host, patterns) { Applies::Yes } else { Applies::No }
     }
 
     /// `Match`: every criterion holds.
@@ -518,6 +504,24 @@ fn slot(key: &str) -> &str {
         "proxyjump" => "proxycommand",
         key => key,
     }
+}
+
+/// `Host` patterns: any matches `host` as typed (case-sensitive) and no negated one does.
+pub(crate) fn host_matches(host: &str, patterns: &[String]) -> bool {
+    let mut matched = false;
+    for pattern in patterns {
+        let (negated, pattern) = match pattern.strip_prefix('!') {
+            Some(pattern) => (true, pattern),
+            None => (false, pattern.as_str()),
+        };
+        if glob_match(host, pattern) {
+            if negated {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
 }
 
 /// A comma separated pattern list: some pattern matches and no negated one does. ssh compares

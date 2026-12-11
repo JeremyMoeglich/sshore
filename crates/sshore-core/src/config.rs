@@ -32,7 +32,7 @@ impl Line {
             LineKind::Comment(comment.trim().to_string())
         } else {
             let (keyword, rest) = split_keyword(content);
-            LineKind::Directive { keyword: keyword.to_string(), args: split_args(rest) }
+            LineKind::Directive { keyword: keyword.to_string(), args: split_args(rest).unwrap_or_else(|args| args) }
         };
         Self { text: text.to_string(), kind }
     }
@@ -54,6 +54,11 @@ impl Line {
         }
     }
 
+    /// A directive with an unterminated quote, which ssh refuses.
+    pub fn unterminated_quote(&self) -> bool {
+        matches!(self.kind, LineKind::Directive { .. }) && split_args(split_keyword(self.text.trim()).1).is_err()
+    }
+
     fn is_keyword(&self, name: &str) -> bool {
         self.directive().is_some_and(|(keyword, _)| keyword.eq_ignore_ascii_case(name))
     }
@@ -67,41 +72,36 @@ fn split_keyword(content: &str) -> (&str, &str) {
     (&content[..end], rest)
 }
 
-/// Splits arguments like OpenSSH does: whitespace separated, `"..."` and `'...'` quote,
-/// a backslash escapes a quote or backslash.
-fn split_args(rest: &str) -> Vec<String> {
+/// Splits arguments like OpenSSH's `argv_split`: space or tab separated, `"..."` and `'...'`
+/// quote, a backslash escapes a quote, a backslash, or (outside quotes) a space, and an unquoted
+/// argument starting with `#` ends the line. `Err` carries the arguments read before an
+/// unterminated quote, which ssh refuses.
+fn split_args(rest: &str) -> Result<Vec<String>, Vec<String>> {
     let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_arg = false;
-    let mut quote: Option<char> = None;
     let mut chars = rest.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if matches!(chars.peek(), Some('"' | '\'' | '\\')) => {
-                current.push(chars.next().unwrap());
-                in_arg = true;
-            }
-            '"' | '\'' if quote == Some(c) => quote = None,
-            '"' | '\'' if quote.is_none() => {
-                quote = Some(c);
-                in_arg = true;
-            }
-            c if c.is_whitespace() && quote.is_none() => {
-                if in_arg {
-                    args.push(std::mem::take(&mut current));
-                    in_arg = false;
+    loop {
+        while chars.next_if(|&c| c == ' ' || c == '\t').is_some() {}
+        if matches!(chars.peek(), None | Some('#')) {
+            return Ok(args);
+        }
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if matches!(chars.peek(), Some('"' | '\'' | '\\')) || (quote.is_none() && chars.peek() == Some(&' ')) => {
+                    current.push(chars.next().unwrap())
                 }
-            }
-            c => {
-                current.push(c);
-                in_arg = true;
+                ' ' | '\t' if quote.is_none() => break,
+                '"' | '\'' if quote.is_none() => quote = Some(c),
+                c if quote == Some(c) => quote = None,
+                c => current.push(c),
             }
         }
-    }
-    if in_arg {
         args.push(current);
+        if quote.is_some() {
+            return Err(args);
+        }
     }
-    args
 }
 
 /// A parsed `ssh_config` file.
@@ -228,6 +228,11 @@ pub fn is_concrete_pattern(pattern: &str) -> bool {
 /// Whether ssh knows `keyword`: current keywords, and old ones it still accepts or ignores.
 pub fn is_known_keyword(keyword: &str) -> bool {
     KEYWORDS.iter().chain(OLD_KEYWORDS).any(|known| known.eq_ignore_ascii_case(keyword))
+}
+
+/// Whether `keyword` is one of ssh's [`OLD_KEYWORDS`], whose arguments are not checked.
+pub fn is_old_keyword(keyword: &str) -> bool {
+    OLD_KEYWORDS.iter().any(|known| known.eq_ignore_ascii_case(keyword))
 }
 
 /// Keywords ssh still reads (as aliases, ignored, or as "unsupported"), and those added by

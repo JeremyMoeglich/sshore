@@ -7,7 +7,8 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::config::{Block, ConfigFile, Line, LineKind, is_concrete_pattern, is_known_keyword};
+use crate::config::{Block, ConfigFile, Line, LineKind, is_known_keyword, is_old_keyword};
+use crate::effective::host_matches;
 use crate::paths;
 
 /// Config backups kept per file.
@@ -153,8 +154,9 @@ impl HostEdit {
     }
 
     /// The host's lines: description, `Host` line and body. `original` is what the host was
-    /// (`HostEdit::default()` for a new host), `block` where it was in `file`.
-    fn block_lines(&self, original: &Self, existing: Option<(&ConfigFile, &Block)>) -> Vec<Line> {
+    /// (`HostEdit::default()` for a new host), `block` where it was in `file`. `alone`: the
+    /// `Host` line names only this host, even if the block names others.
+    fn block_lines(&self, original: &Self, existing: Option<(&ConfigFile, &Block)>, alone: bool) -> Vec<Line> {
         let mut out = Vec::new();
         // description
         match existing {
@@ -167,11 +169,14 @@ impl HostEdit {
         match existing {
             Some((file, block)) => {
                 let header = &file.lines()[block.header()];
-                if self.alias == original.alias {
+                let (keyword, patterns) = header.directive().expect("a block header is a directive");
+                if self.alias == original.alias && !(alone && patterns.len() > 1) {
                     out.push(header.clone());
                 } else {
-                    let (keyword, patterns) = header.directive().expect("a block header is a directive");
-                    let patterns: Vec<&str> = patterns.iter().map(|pattern| if *pattern == original.alias { self.alias.as_str() } else { pattern.as_str() }).collect();
+                    let patterns: Vec<&str> = match alone {
+                        true => vec![self.alias.as_str()],
+                        false => patterns.iter().map(|pattern| if *pattern == original.alias { self.alias.as_str() } else { pattern.as_str() }).collect(),
+                    };
                     let indent = indentation(header.text());
                     out.push(Line::parse(&format!("{indent}{keyword} {}", patterns.iter().map(|pattern| quote(pattern)).collect::<Vec<_>>().join(" "))));
                 }
@@ -182,6 +187,12 @@ impl HostEdit {
         let own: &[Line] = existing.map_or(&[], |(file, block)| &file.lines()[own_lines(file, block)]);
         let indent = own.iter().find(|line| line.directive().is_some()).map_or("  ".to_string(), |line| indentation(line.text()).to_string());
         let other_changed = self.other.trim_end() != original.other.trim_end();
+        let other: Vec<Line> = match other_changed {
+            true => self.other.trim_end().lines().map(|line| if line.trim().is_empty() { Line::parse("") } else { Line::parse(&format!("{indent}{}", line.trim())) }).collect(),
+            false => Vec::new(),
+        };
+        // changed other lines go where the first of them was
+        let mut other = Some(other);
         let mut written: Vec<Field> = Vec::new();
         // where fields new to the block go: after the block's last field line
         let mut after_fields = None;
@@ -198,7 +209,7 @@ impl HostEdit {
                     out.push(line.clone());
                     after_fields = Some(out.len());
                 }
-                None if other_changed => {}
+                None if other_changed => out.extend(other.take().unwrap_or_default()),
                 None => out.push(line.clone()),
             }
         }
@@ -209,10 +220,7 @@ impl HostEdit {
             .collect();
         let at = after_fields.unwrap_or_else(|| out.iter().position(is_header).map_or(out.len(), |header| header + 1));
         out.splice(at..at, new_fields);
-        if other_changed {
-            let text = self.other.trim_end();
-            out.extend(text.lines().map(|line| if line.trim().is_empty() { Line::parse("") } else { Line::parse(&format!("{indent}{}", line.trim())) }));
-        }
+        out.extend(other.unwrap_or_default());
         out
     }
 }
@@ -238,9 +246,10 @@ fn directive(indent: &str, keyword: &str, value: &str) -> Line {
     Line::parse(&format!("{indent}{keyword} {}", quote(value)))
 }
 
-/// `value` as one ssh_config argument: quoted when it has spaces or quotes.
+/// `value` as one ssh_config argument: quoted when it has spaces or quotes, or would start a
+/// comment.
 fn quote(value: &str) -> String {
-    if !value.is_empty() && !value.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+    if !value.is_empty() && !value.starts_with('#') && !value.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
         return value.to_string();
     }
     let escaped: String = value.chars().flat_map(|c| if matches!(c, '"' | '\\') { vec!['\\', c] } else { vec![c] }).collect();
@@ -269,14 +278,23 @@ pub fn save_host(file: &ConfigFile, block: Option<&Block>, original: &HostEdit, 
     match block {
         Some(block) => {
             let range = host_range(file, block);
-            let new = edit.block_lines(original, Some((file, block)));
+            let new = edit.block_lines(original, Some((file, block)), false);
             let header = range.start + new.iter().position(is_header).unwrap_or(0);
             let mut lines = file.lines().to_vec();
             lines.splice(range, new);
             (ConfigFile::from_lines(lines), header)
         }
-        None => insert(file, edit.block_lines(&HostEdit::default(), None)),
+        None => insert(file, edit.block_lines(&HostEdit::default(), None, false), edit),
     }
+}
+
+/// Moves `original`'s host from its `block` in `source` to `target`, saved as `edit`: its lines go
+/// along as they are, except what was edited. Returns the new source, the new target and the
+/// line of the host's `Host` line in it.
+pub fn move_host(source: &ConfigFile, block: &Block, original: &HostEdit, edit: &HostEdit, target: &ConfigFile) -> (ConfigFile, ConfigFile, usize) {
+    let lines = edit.block_lines(original, Some((source, block)), true);
+    let (target, header) = insert(target, lines, edit);
+    (remove_host(source, block, &original.alias), target, header)
 }
 
 /// `file` without `alias`: its block goes, or, when the block also names other hosts, its
@@ -284,10 +302,10 @@ pub fn save_host(file: &ConfigFile, block: Option<&Block>, original: &HostEdit, 
 pub fn remove_host(file: &ConfigFile, block: &Block, alias: &str) -> ConfigFile {
     let mut lines = file.lines().to_vec();
     let patterns = block.host_patterns(file).unwrap_or_default();
-    if patterns.len() > 1 {
+    let rest: Vec<String> = patterns.iter().filter(|pattern| *pattern != alias).map(|pattern| quote(pattern)).collect();
+    if !rest.is_empty() {
         let header = &lines[block.header()];
         let (keyword, _) = header.directive().expect("a block header is a directive");
-        let rest: Vec<String> = patterns.iter().filter(|pattern| *pattern != alias).map(|pattern| quote(pattern)).collect();
         lines[block.header()] = Line::parse(&format!("{}{keyword} {}", indentation(header.text()), rest.join(" ")));
         return ConfigFile::from_lines(lines);
     }
@@ -307,18 +325,47 @@ pub fn remove_host(file: &ConfigFile, block: &Block, alias: &str) -> ConfigFile 
     ConfigFile::from_lines(lines)
 }
 
+/// Whether `block` could apply to `edit`'s host: its `Host` patterns match the alias, or it is a
+/// `Match` whose `host` and `originalhost` lists do not rule the host out. Other criteria are
+/// not decided here.
+fn may_apply(file: &ConfigFile, block: &Block, edit: &HostEdit) -> bool {
+    if let Some(patterns) = block.host_patterns(file) {
+        return host_matches(&edit.alias, patterns);
+    }
+    let Some((_, args)) = file.lines()[block.header()].directive() else { return true };
+    let names = [edit.alias.trim(), edit.host_name.trim()];
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let (negated, word) = word.strip_prefix('!').map_or((false, word.as_str()), |word| (true, word));
+        let (criterion, inline) = word.split_once('=').map_or((word, None), |(criterion, value)| (criterion, Some(value)));
+        let criterion = criterion.to_ascii_lowercase();
+        if matches!(criterion.as_str(), "all" | "canonical" | "final") {
+            continue;
+        }
+        let Some(list) = inline.or_else(|| words.next().map(String::as_str)) else { return true };
+        if matches!(criterion.as_str(), "host" | "originalhost") {
+            let matched = names.iter().any(|name| !name.is_empty() && crate::effective::pattern_list_match(name, list));
+            if matched == negated {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_blank(line: &Line) -> bool {
     matches!(line.kind(), LineKind::Blank)
 }
 
-/// Adds a host's lines before the blocks at the end of `file` that name no host (`Host *`,
-/// `Match` rules), so those defaults do not win over the new host's values; else at the end.
-fn insert(file: &ConfigFile, new: Vec<Line>) -> (ConfigFile, usize) {
+/// Adds `edit`'s host's lines before the first block that could also apply to it (`Host *`,
+/// `Match`), so that block's values do not win over the host's own; else before the blocks at the
+/// end that name no host; else at the end.
+fn insert(file: &ConfigFile, new: Vec<Line>, edit: &HostEdit) -> (ConfigFile, usize) {
     let blocks = file.blocks();
-    let rules_from = blocks
-        .iter()
-        .rposition(|block| block.host_patterns(file).is_some_and(|patterns| patterns.iter().any(|pattern| is_concrete_pattern(pattern))))
-        .map_or(0, |last_host| last_host + 1);
+    let names_host = |block: &Block| block.host_patterns(file).is_some_and(|patterns| patterns.iter().any(|pattern| crate::config::is_concrete_pattern(pattern)));
+    let trailing_rules = blocks.iter().rposition(names_host).map_or(0, |last_host| last_host + 1);
+    let applies = blocks.iter().position(|block| may_apply(file, block, edit));
+    let rules_from = applies.map_or(trailing_rules, |first| first.min(trailing_rules));
     let mut lines = file.lines().to_vec();
     let mut at = match blocks.get(rules_from) {
         Some(rule) => rule.description_lines().start,
@@ -362,13 +409,18 @@ const MATCH_CRITERIA: &[&str] =
 pub fn check(file: &ConfigFile) -> Vec<Problem> {
     let mut problems = Vec::new();
     let mut ignored: Vec<String> = Vec::new();
+    let blocks = file.blocks();
     for (index, line) in file.lines().iter().enumerate() {
         let Some((keyword, args)) = line.directive() else { continue };
         let mut problem = |message: String, fatal: bool| problems.push(Problem { line: index, message, fatal });
         let lower = keyword.to_ascii_lowercase();
+        if line.unterminated_quote() {
+            problem("a quote is not closed".into(), true);
+            continue;
+        }
         if !is_known_keyword(keyword) {
             if !ignored.iter().any(|pattern| crate::effective::pattern_list_match(&lower, pattern)) {
-                problem(format!("ssh does not know \"{keyword}\" and then refuses the whole config"), false);
+                problem(format!("ssh does not know \"{keyword}\""), true);
             }
             continue;
         }
@@ -376,9 +428,22 @@ pub fn check(file: &ConfigFile) -> Vec<Problem> {
             problem(format!("{keyword} needs a value"), true);
             continue;
         }
+        // old keywords ssh ignores take anything; those it still reads, as aliases, do not
+        let ignored_by_ssh = is_old_keyword(keyword) && !FLAGS.contains(&lower.as_str());
+        if let Some(most) = most_args(&lower).filter(|&most| args.len() > most && !ignored_by_ssh) {
+            let takes = if most == 1 { "one value".to_string() } else { format!("at most {most} values") };
+            problem(format!("{keyword} takes {takes}; quote a value with spaces"), true);
+            continue;
+        }
         match lower.as_str() {
-            "ignoreunknown" => ignored.push(args.join(",").to_ascii_lowercase()),
+            // ssh honours it where it applies; for every host only outside blocks or in `Host *`
+            "ignoreunknown" if blocks.iter().rfind(|block| block.header() < index).is_none_or(|block| block.matches_all(file)) => {
+                ignored.push(args.join(",").to_ascii_lowercase())
+            }
             "port" if args[0].parse::<u64>().is_ok() && !is_port(&args[0]) => problem(format!("Port must be from 1 to 65535, not {}", args[0]), true),
+            "port" if !args[0].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')) => {
+                problem(format!("Port takes a number, not \"{}\"", args[0]), true)
+            }
             // ssh also takes service names from /etc/services ("ssh")
             "port" if !is_port(&args[0]) => problem(format!("Port \"{}\" works only if it names a service in /etc/services", args[0]), false),
             "proxyjump" if !is_jump_list(&args[0]) => {
@@ -389,11 +454,20 @@ pub fn check(file: &ConfigFile) -> Vec<Problem> {
                 if args.is_empty() {
                     problem("Match needs criteria, such as \"Match host name\" or \"Match all\"".into(), true);
                 }
+                // criteria before `all`, other than canonical and final
+                let mut before_all = 0;
                 while let Some(word) = words.next() {
                     let criterion = word.trim_start_matches('!').split('=').next().unwrap_or_default().to_ascii_lowercase();
                     if !MATCH_CRITERIA.contains(&criterion.as_str()) {
                         problem(format!("Match does not know \"{word}\""), true);
                         break;
+                    }
+                    if criterion == "all" && (words.len() > 0 || before_all > 1) {
+                        problem("Match all cannot be combined with other criteria".into(), true);
+                        break;
+                    }
+                    if !matches!(criterion.as_str(), "canonical" | "final") {
+                        before_all += 1;
                     }
                     if !matches!(criterion.as_str(), "all" | "canonical" | "final") && !word.contains('=') && words.next().is_none() {
                         problem(format!("Match {criterion} needs a value"), true);
@@ -408,6 +482,37 @@ pub fn check(file: &ConfigFile) -> Vec<Problem> {
         }
     }
     problems
+}
+
+/// Keywords taking a list or a command line: any number of values.
+const LISTS: &[&str] = &[
+    "canonicaldomains", "canonicalizepermittedcnames", "channeltimeout", "globalknownhostsfile", "include", "knownhostscommand",
+    "localcommand", "logverbose", "permitremoteopen", "proxycommand", "proxyjump", "remotecommand", "revokedhostkeys", "sendenv",
+    "setenv", "userknownhostsfile", "versionaddendum", "host", "match",
+];
+
+/// How many values ssh takes for `key`, if limited.
+fn most_args(key: &str) -> Option<usize> {
+    match key {
+        _ if LISTS.contains(&key) => None,
+        "localforward" | "remoteforward" | "ipqos" | "rekeylimit" | "addkeystoagent" => Some(2),
+        _ => Some(1),
+    }
+}
+
+/// The problems in `after` that `before` did not have, compared by message (lines move).
+pub fn new_problems(before: &ConfigFile, after: &ConfigFile) -> Vec<Problem> {
+    let mut old: Vec<String> = check(before).into_iter().map(|problem| problem.message).collect();
+    check(after)
+        .into_iter()
+        .filter(|problem| match old.iter().position(|message| *message == problem.message) {
+            Some(found) => {
+                old.swap_remove(found);
+                false
+            }
+            None => true,
+        })
+        .collect()
 }
 
 fn is_port(text: &str) -> bool {
@@ -431,7 +536,11 @@ pub fn is_jump_list(text: &str) -> bool {
                 // ssh:// takes no brackets
                 Some(_) if uri => return false,
                 Some(inner) => match inner.split_once(']') {
-                    Some((host, after)) => (host, after.strip_prefix(':')),
+                    Some((host, "")) => (host, None),
+                    Some((host, after)) => match after.strip_prefix(':') {
+                        Some(port) => (host, Some(port)),
+                        None => return false,
+                    },
                     None => return false,
                 },
                 None => match rest.rsplit_once(':') {
@@ -449,12 +558,13 @@ const FLAGS: &[&str] = &[
     "enablesshkeysign", "exitonforwardfailure", "forkafterauthentication", "forwardx11", "forwardx11trusted", "gatewayports",
     "gssapiauthentication", "gssapidelegatecredentials", "hashknownhosts", "hostbasedauthentication", "identitiesonly",
     "kbdinteractiveauthentication", "challengeresponseauthentication", "nohostauthenticationforlocalhost", "passwordauthentication",
-    "permitlocalcommand", "proxyusefdpass", "stdinnull", "streamlocalbindunlink", "tcpkeepalive", "visualhostkey",
+    "permitlocalcommand", "proxyusefdpass", "stdinnull", "streamlocalbindunlink", "visualhostkey",
 ];
 
 /// Keywords with their own words besides yes/no.
 const CHOICES: &[(&str, &[&str])] = &[
     ("compression", &["yes", "no"]),
+    ("tcpkeepalive", &["yes", "no", "true", "false", "all"]),
     ("stricthostkeychecking", &["yes", "no", "true", "false", "ask", "accept-new", "off"]),
     ("controlmaster", &["yes", "no", "true", "false", "ask", "auto", "autoask"]),
     ("requesttty", &["yes", "no", "true", "false", "force", "auto"]),
@@ -532,11 +642,17 @@ impl Loaded {
         self.write_backing_up_to(&backups, config)
     }
 
-    fn write_backing_up_to(&self, backups: &Path, config: &ConfigFile) -> Result<(), String> {
+    /// Fails if the file changed since it was read; returns the file a symlink points to.
+    pub fn unchanged(&self) -> Result<PathBuf, String> {
         let path = self.path.canonicalize().map_err(|err| format!("{}: {err}", self.path.display()))?;
         if paths::read(&path)? != self.bytes {
             return Err(format!("{} changed since it was opened here; nothing was written. Reload and edit again.", self.path.display()));
         }
+        Ok(path)
+    }
+
+    fn write_backing_up_to(&self, backups: &Path, config: &ConfigFile) -> Result<(), String> {
+        let path = self.unchanged()?;
         paths::backup(backups, &path, &self.bytes, "conf", BACKUPS)?;
         // a file written with CRLF (Windows editors) keeps them
         let text = config.to_text();
@@ -614,6 +730,13 @@ Host *
         let (saved, header) = save_host(&file, Some(&block), &original, &edit);
         assert!(saved.to_text().contains("\n\n# Database\nHost db\n  LocalForward 5432 localhost:5432\n\n# defaults for all\n"), "{}", saved.to_text());
         assert_eq!(saved.lines()[header].text(), "Host db");
+        // other lines stay where they were, before the fields that follow them
+        let file = ConfigFile::parse("Host a\n  # note\n  ForwardAgent yes\n  User me\n");
+        let a = super::tests::block(&file, "a");
+        let original = HostEdit::read(&file, &a, "a");
+        let edit = HostEdit { other: "# note\nForwardAgent no".into(), ..original.clone() };
+        let (saved, _) = save_host(&file, Some(&a), &original, &edit);
+        assert_eq!(saved.to_text(), "Host a\n  # note\n  ForwardAgent no\n  User me\n");
     }
 
     #[test]
@@ -627,6 +750,14 @@ Host *
             saved.to_text()
         );
         assert_eq!(saved.lines()[header].text(), "Host new");
+        // before an earlier rule that applies to the new host
+        let file = ConfigFile::parse("Host a\n\nHost *.lan\n  User admin\n\nHost b\n");
+        let (saved, _) = save_host(&file, None, &HostEdit::default(), &HostEdit { alias: "c.lan".into(), user: "me".into(), ..HostEdit::default() });
+        assert_eq!(saved.to_text(), "Host a\n\nHost c.lan\n  User me\n\nHost *.lan\n  User admin\n\nHost b\n");
+        // a Match for other hosts does not count
+        let file = ConfigFile::parse("Match host app exec true\n  User x\n\nHost a\n\nMatch host c.lan,d\n  User y\n");
+        let (saved, _) = save_host(&file, None, &HostEdit::default(), &HostEdit { alias: "c.lan".into(), ..HostEdit::default() });
+        assert_eq!(saved.to_text(), "Match host app exec true\n  User x\n\nHost a\n\nHost c.lan\n\nMatch host c.lan,d\n  User y\n");
         // without hosts or rules: at the end
         let (empty, header) = save_host(&ConfigFile::parse(""), None, &HostEdit::default(), &HostEdit { alias: "x".into(), ..HostEdit::default() });
         assert_eq!((empty.to_text().as_str(), header), ("Host x\n", 0));
@@ -640,13 +771,38 @@ Host *
         // a shared block loses only the pattern
         let removed = remove_host(&file, &block(&file, "app2"), "app2");
         assert_eq!(removed.to_text(), SAMPLE.replace("Host app app2\n", "Host app\n"));
+        // a block naming the host twice goes
+        let file = ConfigFile::parse("Host a a\n  User x\n");
+        assert_eq!(remove_host(&file, &block(&file, "a"), "a").to_text(), "");
+    }
+
+    #[test]
+    fn moves_hosts_with_their_lines() {
+        let file = ConfigFile::parse(SAMPLE);
+        let block = block(&file, "app2");
+        let original = HostEdit::read(&file, &block, "app2");
+        let edit = HostEdit { port: "2222".into(), ..original.clone() };
+        let (source, target, header) = move_host(&file, &block, &original, &edit, &ConfigFile::parse("Host other\n"));
+        assert_eq!(source.to_text(), SAMPLE.replace("Host app app2\n", "Host app\n"));
+        assert_eq!(
+            target.to_text(),
+            "Host other\n\n# Production app\nHost app2\n    HostName 10.0.0.9\n    User=deploy\n    Port 2222\n    # keep the old port\n    ForwardAgent no\n"
+        );
+        assert_eq!(target.lines()[header].text(), "Host app2");
     }
 
     #[test]
     fn finds_problems() {
-        let file = ConfigFile::parse("Hostname x\nPort 70000\nUseKeychain yes\nFrobnicate 1\nIgnoreUnknown Frob*\nFrobnicate 2\nMatch hots x\nMatch exec\nUser\n");
+        let file = ConfigFile::parse(
+            "Hostname x\nPort 70000\nUseKeychain yes\nFrobnicate 1\nIgnoreUnknown Frob*\nFrobnicate 2\nMatch hots x\nMatch exec\nUser\n\
+             Port 22 # comment\nPort 22 23\nUser 'a b\nMatch final all\nMatch all host x\nSendEnv A B\n",
+        );
         let found: Vec<(usize, bool)> = check(&file).iter().map(|problem| (problem.line, problem.fatal)).collect();
-        assert_eq!(found, [(1, true), (3, false), (6, true), (7, true), (8, true)]);
+        assert_eq!(found, [(1, true), (3, true), (6, true), (7, true), (8, true), (10, true), (11, true), (13, true)]);
+        // a problem the file had already is not new, wherever it moved
+        let before = ConfigFile::parse("Port 0\nHost a\n");
+        let after = ConfigFile::parse("Host b\nHost a\nPort 0\nUser x y\n");
+        assert_eq!(new_problems(&before, &after).iter().map(|problem| problem.line).collect::<Vec<_>>(), [3]);
     }
 
     /// `check` refuses what ssh refuses, and nothing ssh accepts, tested against ssh itself where
@@ -664,16 +820,20 @@ Host *
             "AddressFamily inet6", "AddressFamily ipv6", "AddressFamily INET", "StrictHostKeyChecking Yes", "ControlPersist YES",
             "ServerAliveInterval 5S", "ConnectTimeout none", "ProxyJump ssh://u@host:22", "ProxyJump ssh://[fe80::1]:22", "ProxyJump [fe80::1]",
             "ProxyJump a@b@c", "ProxyJump host:0", "Port 65535", "Compression true", "Compression NO", "ControlPersist No", "ControlPersist true",
+            "ProxyJump [b]junk", "ProxyJump [b]:22", "ProxyJump [b]", "Port 22 # note", "Port 22#x", "User 'a", "User \"a b\"", "User a\\ b",
+            "HostName x y", "IdentityFile a b", "SendEnv A B", "LocalForward 1 h:2", "LocalForward 1 h:2 3", "RekeyLimit 1G 1h",
+            "Match all", "Match all final", "Match final all", "Match canonical all", "Match all host x", "Match host x all",
+            "Match host x user y all", "Match all # note", "Frobnicate 1", "IgnoreUnknown Frob*\n  Frobnicate 1", "Host a # note", "Port ssh",
         ]
         .iter()
         .map(|line| line.to_string())
         .collect();
         for key in FLAGS {
-            lines.extend([format!("{key} yes"), format!("{key} False"), format!("{key} maybe")]);
+            lines.extend([format!("{key} yes"), format!("{key} False"), format!("{key} maybe"), format!("{key} yes no")]);
         }
         for (key, words) in CHOICES {
             lines.extend(words.iter().map(|word| format!("{key} {word}")));
-            lines.push(format!("{key} bogus"));
+            lines.extend([format!("{key} bogus"), format!("{key} {} {}", words[0], words[0])]);
         }
         let dir = std::env::temp_dir().join(format!("sshore-values-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

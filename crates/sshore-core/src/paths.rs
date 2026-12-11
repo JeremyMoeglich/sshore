@@ -78,7 +78,11 @@ pub fn backup(dir: &Path, path: &Path, bytes: &[u8], extension: &str, keep: usiz
     let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     // files with the same name in different places keep separate backups
     let prefix = format!("{stem}-{:08x}-", fnv1a(path.to_string_lossy().as_bytes()) as u32);
-    let millis = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+    let mut millis = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+    // two saves within a millisecond keep both backups
+    while dir.join(format!("{prefix}{millis}.{extension}")).exists() {
+        millis += 1;
+    }
     let target = dir.join(format!("{prefix}{millis}.{extension}"));
     // as private as sshore's other files, whatever the shared original allows
     write_private(&target, bytes).map_err(|err| format!("backup {}: {err}", target.display()))?;
@@ -132,8 +136,33 @@ pub fn replace(path: &Path, bytes: &[u8], original: &[u8]) -> Result<(), String>
         let _ = std::fs::remove_file(&temp);
         return Err(format!("{} changed while saving; nothing was written, try again", path.display()));
     }
-    std::fs::rename(&temp, path).map_err(|err| {
+    swap(&temp, path).map_err(|err| {
         let _ = std::fs::remove_file(&temp);
         format!("{}: {err}", path.display())
     })
+}
+
+/// Puts `temp` in place of `path`.
+#[cfg(not(windows))]
+fn swap(temp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(temp, path)
+}
+
+/// Puts `temp` in place of `path`, keeping the file's access control list and attributes, which a
+/// rename would replace with the directory's defaults.
+#[cfg(windows)]
+fn swap(temp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32, exclude: *mut u8, reserved: *mut u8) -> i32;
+    }
+    const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x2;
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (path, temp) = (wide(path), wide(temp));
+    // SAFETY: both paths are NUL-terminated and outlive the call; the other pointers may be null.
+    let replaced = unsafe {
+        ReplaceFileW(path.as_ptr(), temp.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if replaced == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }

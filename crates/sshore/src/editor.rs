@@ -48,8 +48,8 @@ impl Editor {
     pub(crate) fn can_save(&self) -> bool {
         self.changed()
             && match self {
-                Self::Host(editor) => editor.plan.as_ref().is_ok_and(|plan| !plan.problems.iter().any(|problem| problem.fatal)),
-                Self::File(editor) => !editor.problems.iter().any(|problem| problem.fatal),
+                Self::Host(editor) => editor.plan.as_ref().is_ok_and(|plan| !plan.blocking),
+                Self::File(editor) => !editor.blocking,
             }
     }
 }
@@ -88,8 +88,10 @@ struct Plan {
     block: (PathBuf, Range<usize>),
     /// What applies to the host with the changes.
     effective: Effective,
-    /// Problems in the host's lines.
+    /// Problems in the host's lines, and new ones elsewhere in the files written.
     problems: Vec<Problem>,
+    /// A new problem that makes ssh refuse the config: saving would break every connection.
+    blocking: bool,
 }
 
 fn load(hosts: &Hosts) -> Result<Vec<Loaded>, String> {
@@ -167,8 +169,8 @@ impl HostEditor {
         if alias.is_empty() {
             return Err("Give the host a name: what you type after ssh.".into());
         }
-        if alias.contains(|c: char| c.is_whitespace() || "*?!,#\"'\\".contains(c)) {
-            return Err("A host name cannot contain spaces or any of * ? ! , # \" ' \\.".into());
+        if alias.contains(|c: char| c.is_whitespace() || "*?!,#=\"'\\".contains(c)) {
+            return Err("A host name cannot contain spaces or any of * ? ! , # = \" ' \\.".into());
         }
         let other = ConfigFile::parse(&self.edit.other);
         let starts_block =
@@ -182,28 +184,47 @@ impl HostEditor {
         }
         let edit = HostEdit { alias: alias.to_string(), ..self.edit.clone() };
         let target = self.index(&self.file)?;
-        let mut writes = Vec::new();
-        let (config, header) = match &self.existing {
+        let gone = || format!("{} is no longer in its file; cancel and reload", self.original.alias);
+        let (writes, header) = match &self.existing {
             Some((old, file)) if *file == self.file => {
                 let config = &self.loaded[target].config;
-                let block = find_block(config, old).ok_or("the host is no longer in its file; cancel and reload")?;
-                edit::save_host(config, Some(&block), &self.original, &edit)
+                let block = find_block(config, old).ok_or_else(gone)?;
+                let (config, header) = edit::save_host(config, Some(&block), &self.original, &edit);
+                (vec![(target, config)], header)
             }
             Some((old, file)) => {
                 let source = self.index(file)?;
                 let config = &self.loaded[source].config;
-                let block = find_block(config, old).ok_or("the host is no longer in its file; cancel and reload")?;
-                writes.push((source, edit::remove_host(config, &block, old)));
-                edit::save_host(&self.loaded[target].config, None, &HostEdit::default(), &edit)
+                let block = find_block(config, old).ok_or_else(gone)?;
+                let (source_config, target_config, header) = edit::move_host(config, &block, &self.original, &edit, &self.loaded[target].config);
+                (vec![(target, target_config), (source, source_config)], header)
             }
-            None => edit::save_host(&self.loaded[target].config, None, &HostEdit::default(), &edit),
+            None => {
+                let (config, header) = edit::save_host(&self.loaded[target].config, None, &HostEdit::default(), &edit);
+                (vec![(target, config)], header)
+            }
         };
+        let config = &writes[0].1;
         let end = config.blocks().into_iter().find(|block| block.header() == header).map_or(header + 1, |block| block.body().end);
-        let problems = edit::check(&config).into_iter().filter(|problem| (header..end).contains(&problem.line)).collect();
-        writes.insert(0, (target, config));
+        let mut problems: Vec<Problem> = edit::check(config).into_iter().filter(|problem| (header..end).contains(&problem.line)).collect();
+        // ssh reads every line of every file, so a problem anywhere breaks all hosts; those the
+        // files already had do not stop saving
+        let mut blocking = false;
+        for (index, config) in &writes {
+            for problem in edit::new_problems(&self.loaded[*index].config, config) {
+                blocking |= problem.fatal;
+                if *index != target || !(header..end).contains(&problem.line) {
+                    let at = source_label(&Source::Line { file: self.loaded[*index].path.clone(), line: problem.line + 1 });
+                    problems.push(Problem { message: format!("{at}: {}", problem.message), ..problem });
+                }
+            }
+        }
         let overlay = writes.iter().map(|(index, config)| (self.loaded[*index].path.clone(), config.to_text())).collect();
         let effective = effective::evaluate(Destination::host(alias), &Files { overlay, ..Files::standard() });
-        Ok(Plan { writes, block: (self.file.clone(), header..end), effective, problems })
+        if let Some(err) = effective.errors().iter().find(|err| err.contains("nested too deeply")) {
+            return Err(format!("The config would include itself: {err}."));
+        }
+        Ok(Plan { writes, block: (self.file.clone(), header..end), effective, problems, blocking })
     }
 
     /// Lines outside the host's block that name it: jump hosts, `Match host` lists, other
@@ -235,9 +256,15 @@ impl HostEditor {
 
     /// Writes the plan, and changes KeePass as needed in the background.
     fn save(&mut self, app: &mut Sshore) -> Result<Saved, String> {
+        // Ctrl+S can come before this frame's form changes were planned
+        self.refresh(app.hosts());
         let plan = self.plan.as_ref().map_err(Clone::clone)?;
-        if plan.problems.iter().any(|problem| problem.fatal) {
+        if plan.blocking {
             return Err("Fix the problems marked in red first.".into());
+        }
+        // a move writes two files: both must be as read before either is written
+        for (index, _) in &plan.writes {
+            self.loaded[*index].unchanged()?;
         }
         for (written, (index, config)) in plan.writes.iter().enumerate() {
             if let Err(err) = self.loaded[*index].write(config) {
@@ -505,6 +532,8 @@ pub(crate) struct FileEditor {
     loaded: Loaded,
     text: String,
     problems: Vec<Problem>,
+    /// A problem ssh would refuse that the file did not have: saving would break every connection.
+    blocking: bool,
     /// The text `problems` are for.
     checked: String,
 }
@@ -514,11 +543,21 @@ impl FileEditor {
         let loaded = Loaded::read(path)?;
         let text = loaded.config.to_text();
         let problems = edit::check(&loaded.config);
-        Ok(Self { checked: text.clone(), text, loaded, problems })
+        Ok(Self { checked: text.clone(), text, loaded, problems, blocking: false })
+    }
+
+    fn recheck(&mut self) {
+        if self.checked != self.text {
+            let config = ConfigFile::parse(&self.text);
+            self.problems = edit::check(&config);
+            self.blocking = edit::new_problems(&self.loaded.config, &config).iter().any(|problem| problem.fatal);
+            self.checked = self.text.clone();
+        }
     }
 
     fn save(&mut self) -> Result<Saved, String> {
-        if self.problems.iter().any(|problem| problem.fatal) {
+        self.recheck();
+        if self.blocking {
             return Err("Fix the problems marked in red first.".into());
         }
         self.loaded.write(&ConfigFile::parse(&self.text))?;
@@ -526,10 +565,7 @@ impl FileEditor {
     }
 
     fn show(&mut self, ui: &mut Ui) {
-        if self.checked != self.text {
-            self.problems = edit::check(&ConfigFile::parse(&self.text));
-            self.checked = self.text.clone();
-        }
+        self.recheck();
         let palette = theme::palette(ui);
         ui.add_space(12.0);
         // above the text, so they stay in sight in a long file
