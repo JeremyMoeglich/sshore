@@ -14,6 +14,7 @@ use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source, 
 use sshore_core::store::{self, Decrypted, Index, StoreConfig, StoreKey, StoredEntry, never_save};
 use sshore_core::{askpass, handover, keyring, launch};
 
+use crate::editor::{Editor, FileEditor, HostEditor};
 use crate::icons::Icon;
 use crate::store_dialog::{self, StoreDialog};
 use crate::theme::{self, Kind};
@@ -84,6 +85,8 @@ pub(crate) struct Unlocked {
 pub(crate) enum Done {
     Store { job: u64, config: StoreConfig, key: StoreKey, remembered: bool, opened: Result<Decrypted, String> },
     HandedOver { alias: String, token: Result<handover::Token, String> },
+    /// The editor renamed entries or saved a password.
+    StoreChanged(Result<(), String>),
     Dialog(store_dialog::Done),
 }
 
@@ -137,6 +140,7 @@ pub(crate) struct Sshore {
     /// The last reload by hand: when, in which frame, and what changed.
     reloaded: Option<(Instant, u64, String)>,
     dialog: Option<Dialog>,
+    pub(crate) editor: Option<Editor>,
     errors: Vec<String>,
 }
 
@@ -164,12 +168,17 @@ impl Sshore {
             search: String::new(),
             reloaded: None,
             dialog: None,
+            editor: None,
             errors: Vec::new(),
         };
         if let Some(key) = this.settings.store.as_ref().and_then(|config| keyring::load(&config.database)) {
             this.open_store(key, true);
         }
         this
+    }
+
+    pub(crate) fn hosts(&self) -> &Hosts {
+        &self.hosts
     }
 
     pub(crate) fn next_job(&mut self) -> u64 {
@@ -196,6 +205,12 @@ impl Sshore {
                 }
             },
             Done::Store { .. } => {}
+            Done::StoreChanged(result) => {
+                if let Err(err) = result {
+                    self.error(err);
+                }
+                self.reopen_store();
+            }
             Done::HandedOver { alias, token } => {
                 let token = token.inspect_err(|err| self.error(format!("Saved passwords not passed on: {err}"))).ok();
                 match launch::open_in_terminal(&alias, token.as_ref(), &self.settings) {
@@ -333,13 +348,20 @@ impl Sshore {
     }
 
     fn select(&mut self, selection: Selection) {
+        if let Some(editor) = &self.editor {
+            if editor.changed() {
+                self.error("Save or cancel the edit first.");
+                return;
+            }
+            self.editor = None;
+        }
         match selection {
             Selection::Host(alias) => self.select_host(alias),
             Selection::File(path) => self.selected = Some(Selection::File(path)),
         }
     }
 
-    fn select_host(&mut self, alias: String) {
+    pub(crate) fn select_host(&mut self, alias: String) {
         self.selected = Some(Selection::Host(alias.clone()));
         self.show(alias);
     }
@@ -411,6 +433,30 @@ impl Sshore {
         self.worker.spawn(move || Done::HandedOver { token: askpass::hand_over(&alias, &database, &config), alias });
     }
 
+    /// Starts a new host in the selected file, or the selected host's, else `~/.ssh/config`.
+    fn new_host(&mut self) {
+        if self.editor.as_ref().is_some_and(Editor::changed) {
+            return self.error("Save or cancel the edit first.");
+        }
+        let file = match &self.selected {
+            Some(Selection::File(path)) => Some(path.clone()),
+            Some(Selection::Host(alias)) => self.hosts.find(alias).map(|host| self.hosts.files()[host.file()].path().to_path_buf()),
+            None => None,
+        };
+        let Some(file) = file.or_else(|| self.hosts.files().first().map(|file| file.path().to_path_buf())).or_else(effective::user_config) else { return };
+        if !file.exists() {
+            // the first host: ssh's config does not exist yet
+            if let Err(err) = sshore_core::paths::write_private(&file, b"") {
+                return self.error(format!("{}: {err}", file.display()));
+            }
+            self.reload_quietly();
+        }
+        match HostEditor::new_host(&self.hosts, file) {
+            Ok(editor) => self.editor = Some(Editor::Host(Box::new(editor))),
+            Err(err) => self.error(err),
+        }
+    }
+
     fn edit(&mut self, path: &Path) {
         if let Err(err) = launch::open_in_editor(path, &self.settings) {
             self.error(err);
@@ -420,7 +466,7 @@ impl Sshore {
     /// Re-reads the ssh config; the reload button then spins once and says what changed.
     fn reload(&mut self) {
         let before = snapshot(&self.hosts);
-        self.hosts = Hosts::load();
+        self.reload_quietly();
         let after = snapshot(&self.hosts);
         let added = after.keys().filter(|alias| !before.contains_key(*alias)).count();
         let removed = before.keys().filter(|alias| !after.contains_key(*alias)).count();
@@ -436,9 +482,12 @@ impl Sshore {
             _ => format!("Hosts: {}", parts.join(", ")),
         };
         self.reloaded = Some((Instant::now(), self.worker.ctx.cumulative_pass_nr(), note));
-        if let Some(Selection::Host(alias)) = self.selected.clone() {
-            self.show(alias);
-        }
+    }
+
+    /// Re-reads the ssh config (and the store's state), keeping the selection where it still
+    /// exists.
+    pub(crate) fn reload_quietly(&mut self) {
+        self.hosts = Hosts::load();
         // otherwise shown only while nothing is selected
         for err in self.hosts.errors() {
             if !self.errors.contains(err) {
@@ -568,9 +617,13 @@ impl Sshore {
         ui.painter().rect_filled(left, 0.0, palette.sidebar);
         ui.painter().vline(left.right() - 0.5, rect.y_range(), Stroke::new(1.0, palette.border));
         let search = left.shrink2(vec2(12.0, 10.0));
-        ui.scope_builder(UiBuilder::new().max_rect(search), |ui| {
+        ui.scope_builder(UiBuilder::new().max_rect(search).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let edit = TextEdit::singleline(&mut self.search).id(search_id()).hint_text(RichText::new("Search hosts").color(palette.faint));
-            theme::text_edit(ui, edit, Some(Icon::Search), search.width());
+            theme::text_edit(ui, edit, Some(Icon::Search), search.width() - 32.0);
+            if theme::icon_button(ui, Icon::Plus, "New host").clicked() {
+                self.new_host();
+            }
         });
 
         let right = Rect::from_min_max(pos2(left.right() + 24.0, rect.top()), pos2(rect.right() - 12.0, rect.bottom()));
@@ -597,16 +650,36 @@ impl Sshore {
                 self.dialog = Some(Dialog::Store(StoreDialog::new(self)));
             }
             ui.add_space(12.0);
-            let title = match self.selected.clone() {
-                Some(Selection::Host(alias)) if self.hosts.find(&alias).is_some() => {
+            let title = match (&self.editor, self.selected.clone()) {
+                (Some(editor), _) => {
+                    let can_save = editor.can_save();
+                    let title = editor.title();
+                    if theme::button_enabled(ui, can_save, Kind::Primary, Some(Icon::Check), "Save").on_hover_text("Ctrl+S").clicked() {
+                        self.save_editor();
+                    }
+                    if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                        self.editor = None;
+                    }
+                    title
+                }
+                (None, Some(Selection::Host(alias))) if self.hosts.find(&alias).is_some() => {
                     if theme::button(ui, Kind::Primary, Some(Icon::Play), "Connect").clicked() {
                         self.connect(&alias);
                     }
+                    if theme::button(ui, Kind::Secondary, Some(Icon::Edit), "Edit").clicked() {
+                        match HostEditor::edit_host(&self.hosts, &alias) {
+                            Ok(editor) => self.editor = Some(Editor::Host(Box::new(editor))),
+                            Err(err) => self.error(err),
+                        }
+                    }
                     alias
                 }
-                Some(Selection::File(path)) => {
+                (None, Some(Selection::File(path))) => {
                     if theme::button(ui, Kind::Secondary, Some(Icon::Edit), "Edit").clicked() {
-                        self.edit(&path);
+                        match FileEditor::open(&path) {
+                            Ok(editor) => self.editor = Some(Editor::File(editor)),
+                            Err(err) => self.error(err),
+                        }
                     }
                     display_path(&path)
                 }
@@ -726,9 +799,19 @@ impl Sshore {
     }
 
     fn details(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        // each host, file and editor keeps its own scroll position
+        let shown = match (&self.editor, &self.selected) {
+            (Some(editor), _) => editor.title(),
+            (None, Some(Selection::Host(alias))) => format!("host {alias}"),
+            (None, Some(Selection::File(path))) => format!("file {}", path.display()),
+            (None, None) => String::new(),
+        };
+        egui::ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 10, bottom: 24 }).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(720.0));
+                if self.editor.is_some() {
+                    return self.show_editor(ui);
+                }
                 match self.selected.clone() {
                     Some(Selection::Host(alias)) if self.hosts.find(&alias).is_some() => self.host(&alias, ui),
                     Some(Selection::File(path)) => self.file(&path, ui),
@@ -931,7 +1014,7 @@ impl Rows {
 }
 
 /// `config:12` and `conf.d/work.conf:3` inside `~/.ssh`, else the full path.
-fn source_label(source: &Source) -> String {
+pub(crate) fn source_label(source: &Source) -> String {
     match source {
         Source::Line { file, line } => format!("{}:{line}", search_name(file)),
         Source::Destination => "jump host spec".into(),
@@ -953,6 +1036,9 @@ impl egui_software_backend::App for Sshore {
         ctx.request_repaint_after(self.next_keyring_check - now);
 
         self.navigate(&ctx);
+        if self.editor.as_ref().is_some_and(Editor::can_save) && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
+            self.save_editor();
+        }
         let palette = theme::palette(ui);
         egui::Panel::top("header").exact_size(52.0).frame(Frame::NONE.fill(palette.background)).show(ui, |ui| self.header(ui));
         egui::Panel::left("sidebar")

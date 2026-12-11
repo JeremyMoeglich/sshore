@@ -8,7 +8,6 @@
 //! are written.
 
 use std::fs::File;
-use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -222,9 +221,83 @@ pub fn save_password(config: &StoreConfig, key: &StoreKey, alias: &str, user: &s
 }
 
 fn save_password_backing_up_to(backups: &Path, config: &StoreConfig, key: &StoreKey, alias: &str, user: &str, password: &str) -> Result<String, String> {
+    let change = |database: &mut Database, group_id: GroupId, entries: &[(EntryId, StoredEntry)]| {
+        let names: Vec<StoredEntry> = entries.iter().map(|(_, name)| name.clone()).collect();
+        Ok(match find_entry(&names, alias, user) {
+            Some(found) => {
+                let id = entries.iter().find(|(_, name)| name == found).map(|(id, _)| *id).expect("found among them");
+                let mut entry = database.entry_mut(id).ok_or("entry vanished")?;
+                entry.edit_tracking(|entry| {
+                    entry.set_protected(fields::PASSWORD, password);
+                    if found.username.is_empty() {
+                        entry.set_unprotected(fields::USERNAME, user);
+                    }
+                });
+                found.title.clone()
+            }
+            None => {
+                let title = if names.iter().any(|entry| entry.title == alias) { format!("{user}@{alias}") } else { alias.to_string() };
+                let mut group = database.group_mut(group_id).ok_or("group vanished")?;
+                group.add_entry().edit(|entry| {
+                    entry.set_unprotected(fields::TITLE, title.as_str());
+                    entry.set_unprotected(fields::USERNAME, user);
+                    entry.set_protected(fields::PASSWORD, password);
+                });
+                title
+            }
+        })
+    };
+    let kept = |check: &Database| self::password(check, config, alias, user).is_some_and(|(_, saved)| saved.as_str() == password);
+    modify(backups, config, key, change, kept)
+}
+
+/// Renames the entries of host `old` (titled `old` or `user@old`) in the configured group to
+/// `new`, after the host was renamed, and returns their new titles.
+pub fn rename_host(config: &StoreConfig, key: &StoreKey, old: &str, new: &str) -> Result<Vec<String>, String> {
+    let backups = paths::data_dir().ok_or("no data directory for the backup")?.join("backups");
+    rename_host_backing_up_to(&backups, config, key, old, new)
+}
+
+fn rename_host_backing_up_to(backups: &Path, config: &StoreConfig, key: &StoreKey, old: &str, new: &str) -> Result<Vec<String>, String> {
+    let renamed = |title: &str| -> Option<String> {
+        if title == old {
+            return Some(new.to_string());
+        }
+        title.strip_suffix(old).and_then(|user| user.strip_suffix('@')).filter(|user| !user.is_empty()).map(|user| format!("{user}@{new}"))
+    };
+    let change = |database: &mut Database, _: GroupId, entries: &[(EntryId, StoredEntry)]| {
+        let mut titles = Vec::new();
+        for (id, name) in entries {
+            let Some(title) = renamed(&name.title) else { continue };
+            let mut entry = database.entry_mut(*id).ok_or("entry vanished")?;
+            entry.edit_tracking(|entry| entry.set_unprotected(fields::TITLE, title.as_str()));
+            titles.push(title);
+        }
+        Ok(titles)
+    };
+    let gone = |check: &Database| {
+        let titles: Vec<String> = find_group(check, &config.group)
+            .and_then(|group| check.group(group))
+            .map(|group| group.entries().map(|entry| entry.get_title().unwrap_or_default().to_string()).collect())
+            .unwrap_or_default();
+        !titles.iter().any(|title| renamed(title).is_some())
+    };
+    modify(backups, config, key, change, gone)
+}
+
+/// Changes the configured group of the database with `change`, then writes it back safely:
+/// through symlinks, re-read first, only in the format it already has, checked to open again and
+/// to pass `verify`, the previous file backed up, replaced atomically unless it changed meanwhile.
+fn modify<T>(
+    backups: &Path,
+    config: &StoreConfig,
+    key: &StoreKey,
+    change: impl FnOnce(&mut Database, GroupId, &[(EntryId, StoredEntry)]) -> Result<T, String>,
+    verify: impl FnOnce(&Database) -> bool,
+) -> Result<T, String> {
     // through a symlink, the shared file it points to is the one to change
     let path = &config.database.canonicalize().map_err(|err| format!("{}: {err}", config.database.display()))?;
-    let original = read(path)?;
+    let original = paths::read(path)?;
     let mut database = decrypt(path, &original, key)?;
     if database.config.version != CURRENT_TARGET_DATABASE_VERSION {
         return Err(format!(
@@ -235,7 +308,6 @@ fn save_password_backing_up_to(backups: &Path, config: &StoreConfig, key: &Store
     }
     let group_id = find_group(&database, &config.group)
         .ok_or_else(|| format!("the KeePass group {} no longer exists", display_group(&config.group)))?;
-
     let entries: Vec<(EntryId, StoredEntry)> = database
         .group(group_id)
         .map(|group| {
@@ -251,114 +323,18 @@ fn save_password_backing_up_to(backups: &Path, config: &StoreConfig, key: &Store
                 .collect()
         })
         .unwrap_or_default();
-    let names: Vec<StoredEntry> = entries.iter().map(|(_, name)| name.clone()).collect();
-    let title = match find_entry(&names, alias, user) {
-        Some(found) => {
-            let id = entries.iter().find(|(_, name)| name == found).map(|(id, _)| *id).expect("found among them");
-            let mut entry = database.entry_mut(id).ok_or("entry vanished")?;
-            entry.edit_tracking(|entry| {
-                entry.set_protected(fields::PASSWORD, password);
-                if found.username.is_empty() {
-                    entry.set_unprotected(fields::USERNAME, user);
-                }
-            });
-            found.title.clone()
-        }
-        None => {
-            let title = if names.iter().any(|entry| entry.title == alias) { format!("{user}@{alias}") } else { alias.to_string() };
-            let mut group = database.group_mut(group_id).ok_or("group vanished")?;
-            group.add_entry().edit(|entry| {
-                entry.set_unprotected(fields::TITLE, title.as_str());
-                entry.set_unprotected(fields::USERNAME, user);
-                entry.set_protected(fields::PASSWORD, password);
-            });
-            title
-        }
-    };
+    let result = change(&mut database, group_id, &entries)?;
 
     let mut written = Vec::new();
     database.save(&mut written, key.database_key()).map_err(|err| format!("could not encode the database: {err}"))?;
     // never replace a team's database with something that does not open again
     let check = decrypt(path, &written, key).map_err(|err| format!("the re-encoded database does not open ({err}); nothing was written"))?;
-    if self::password(&check, config, alias, user).is_none_or(|(_, saved)| saved.as_str() != password) {
-        return Err("the re-encoded database lost the password; nothing was written".into());
+    if !verify(&check) {
+        return Err("the re-encoded database lost the change; nothing was written".into());
     }
-    backup(backups, path, &original)?;
-    replace(path, &written, &original)?;
-    Ok(title)
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    File::open(path).and_then(|mut file| file.read_to_end(&mut bytes)).map_err(|err| format!("{}: {err}", path.display()))?;
-    Ok(bytes)
-}
-
-/// Keeps a copy of the database as it was before sshore changed it, in sshore's data directory.
-/// The copy is as encrypted as the original. The newest few per database are kept.
-fn backup(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    const KEEP: usize = 5;
-    let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "database".into());
-    // databases with the same name in different places keep separate backups
-    let prefix = format!("{stem}-{:08x}-", fnv1a(path.to_string_lossy().as_bytes()) as u32);
-    let millis = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
-    let target = dir.join(format!("{prefix}{millis}.kdbx"));
-    // as private as sshore's other files, whatever the shared original allows
-    paths::write_private(&target, bytes).map_err(|err| format!("backup {}: {err}", target.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-
-    let mut backups: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default();
-    backups.retain(|backup| {
-        let name = backup.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        name.strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(".kdbx"))
-            .is_some_and(|stamp| stamp.chars().all(|c| c.is_ascii_digit()))
-    });
-    // same-length timestamps sort numerically
-    backups.sort();
-    for old in backups.iter().rev().skip(KEEP) {
-        let _ = std::fs::remove_file(old);
-    }
-    Ok(())
-}
-
-/// A stable hash for backup names.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
-}
-
-/// Replaces `path` with `bytes` atomically, unless its content is no longer `original` (someone
-/// saved it meanwhile; their change must not be lost). The window between that check and the
-/// rename remains; KeePass clients have no locking to close it.
-fn replace(path: &Path, bytes: &[u8], original: &[u8]) -> Result<(), String> {
-    let dir = path.parent().ok_or("the database has no directory")?;
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = dir.join(format!(".{name}.sshore-{}.tmp", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        let mut file = File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        let permissions = std::fs::metadata(path)?.permissions();
-        std::fs::set_permissions(&temp, permissions)
-    };
-    if let Err(err) = write() {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("{}: {err}", temp.display()));
-    }
-    if read(path)? != original {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("{} changed while saving; nothing was written, try again", path.display()));
-    }
-    std::fs::rename(&temp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&temp);
-        format!("{}: {err}", path.display())
-    })
+    paths::backup(backups, path, &original, "kdbx", 5)?;
+    paths::replace(path, &written, &original)?;
+    Ok(result)
 }
 
 /// The configured group's entry names, kept outside the database so that sshore knows which
@@ -521,6 +497,15 @@ mod tests {
         assert!(Contents::read(&opened).entries(&["ssh".to_string()]).unwrap().is_empty());
         let nas = opened.iter_all_entries().find(|entry| entry.get_title() == Some("nas")).unwrap();
         assert_eq!(nas.historical(0).unwrap().get_password(), Some("first"));
+
+        // renaming the host takes both entries along, and only them
+        save_password_backing_up_to(&backups, &config, &key, "nas-old", "admin", "other").unwrap();
+        let titles = rename_host_backing_up_to(&backups, &config, &key, "nas", "storage").unwrap();
+        assert_eq!(titles, ["storage", "root@storage"]);
+        let opened = open(&path, &key).unwrap();
+        assert_eq!(password(&opened, &config, "storage", "root").unwrap().1.as_str(), "third");
+        assert!(password(&opened, &config, "nas", "admin").is_none());
+        assert_eq!(password(&opened, &config, "nas-old", "admin").unwrap().1.as_str(), "other");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

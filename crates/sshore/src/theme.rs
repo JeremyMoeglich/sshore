@@ -26,6 +26,8 @@ pub struct Palette {
     pub accent_hover: Color32,
     pub on_accent: Color32,
     pub danger: Color32,
+    /// Something that does not apply as written.
+    pub warning: Color32,
 }
 
 const DARK: Palette = Palette {
@@ -43,6 +45,7 @@ const DARK: Palette = Palette {
     accent_hover: Color32::from_rgb(0x55, 0x8c, 0xf5),
     on_accent: Color32::WHITE,
     danger: Color32::from_rgb(0xf2, 0x6d, 0x6d),
+    warning: Color32::from_rgb(0xe3, 0xb3, 0x4f),
 };
 
 const LIGHT: Palette = Palette {
@@ -60,6 +63,7 @@ const LIGHT: Palette = Palette {
     accent_hover: Color32::from_rgb(0x1f, 0x5a, 0xd4),
     on_accent: Color32::WHITE,
     danger: Color32::from_rgb(0xd0, 0x3b, 0x3b),
+    warning: Color32::from_rgb(0xa3, 0x66, 0x00),
 };
 
 pub fn palette(ui: &Ui) -> &'static Palette {
@@ -187,6 +191,8 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon, q
 pub enum Kind {
     Primary,
     Secondary,
+    /// Confirms something that cannot be undone here.
+    Danger,
 }
 
 /// A text button, optionally with a leading icon.
@@ -197,7 +203,7 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<Icon>, label: &str) -> Respo
 pub fn button_enabled(ui: &mut Ui, enabled: bool, kind: Kind, icon: Option<Icon>, label: &str) -> Response {
     let palette = palette(ui);
     let text_color = match kind {
-        Kind::Primary => palette.on_accent,
+        Kind::Primary | Kind::Danger => palette.on_accent,
         Kind::Secondary => palette.text,
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), medium(14.0), text_color);
@@ -209,6 +215,7 @@ pub fn button_enabled(ui: &mut Ui, enabled: bool, kind: Kind, icon: Option<Icon>
     let (fill, stroke) = match kind {
         Kind::Primary => (if hovered { palette.accent_hover } else { palette.accent }, Stroke::NONE),
         Kind::Secondary => (if hovered { palette.hover } else { palette.surface }, Stroke::new(1.0, palette.border)),
+        Kind::Danger => (if hovered { palette.danger.gamma_multiply(0.85) } else { palette.danger }, Stroke::NONE),
     };
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let opacity = if enabled { 1.0 } else { 0.5 };
@@ -415,6 +422,69 @@ fn value_line(ui: &mut Ui, line: &ValueLine) -> bool {
         }
     });
     clicked
+}
+
+/// A labelled row of a form card: the label on the left, `add`'s inputs on the right. Rows after
+/// the first are separated by a line.
+pub fn form_row<R>(ui: &mut Ui, first: bool, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    const KEY_WIDTH: f32 = 140.0;
+    let palette = palette(ui);
+    if !first {
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, palette.border));
+    }
+    ui.add_space(8.0);
+    let inner = ui
+        .horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.allocate_ui_with_layout(vec2(KEY_WIDTH, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_width(KEY_WIDTH);
+                ui.label(RichText::new(label).color(palette.muted));
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                add(ui)
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(8.0);
+    inner
+}
+
+/// A small line of text under an input.
+pub fn note(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add(Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+}
+
+/// Buttons joined into one control, the one for `value` selected.
+pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let palette = palette(ui);
+    let mut changed = false;
+    let galleys: Vec<_> =
+        options.iter().map(|(_, label)| ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), Color32::PLACEHOLDER)).collect();
+    let widths: Vec<f32> = galleys.iter().map(|galley| galley.size().x + 24.0).collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 4.0, CONTROL_HEIGHT), Sense::hover());
+    ui.painter().rect(rect, RADIUS, palette.input, Stroke::new(1.0, palette.border), egui::StrokeKind::Inside);
+    let mut x = rect.left() + 2.0;
+    for (((option, label), galley), width) in options.iter().zip(galleys).zip(widths) {
+        let button = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(width, rect.height() - 4.0));
+        let response = ui.interact(button, ui.make_persistent_id(("segment", *label)), Sense::click());
+        let selected = *value == *option;
+        if selected {
+            ui.painter().rect_filled(button, RADIUS - 2, palette.selected);
+        } else if response.hovered() {
+            ui.painter().rect_filled(button, RADIUS - 2, palette.hover);
+        }
+        let color = if selected { palette.text } else { palette.muted };
+        ui.painter().galley(button.center() - galley.size() / 2.0, galley, color);
+        if response.clicked() && !selected {
+            *value = *option;
+            changed = true;
+        }
+        x += width;
+    }
+    changed
 }
 
 /// The frame of dialogs.

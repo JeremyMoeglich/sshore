@@ -24,9 +24,11 @@ pub enum Icon {
     File,
     Alert,
     Check,
+    Plus,
+    Trash,
 }
 
-const COUNT: usize = 15;
+const COUNT: usize = 17;
 
 impl Icon {
     fn svg(self) -> &'static str {
@@ -46,6 +48,8 @@ impl Icon {
             Self::File => include_str!("../assets/icons/file-text.svg"),
             Self::Alert => include_str!("../assets/icons/circle-alert.svg"),
             Self::Check => include_str!("../assets/icons/check.svg"),
+            Self::Plus => include_str!("../assets/icons/plus.svg"),
+            Self::Trash => include_str!("../assets/icons/trash-2.svg"),
         }
     }
 

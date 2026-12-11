@@ -116,6 +116,10 @@ impl ConfigFile {
         Self { lines: text.lines().map(Line::parse).collect() }
     }
 
+    pub fn from_lines(lines: Vec<Line>) -> Self {
+        Self { lines }
+    }
+
     pub fn lines(&self) -> &[Line] {
         &self.lines
     }
@@ -221,6 +225,22 @@ pub fn is_concrete_pattern(pattern: &str) -> bool {
     !pattern.starts_with('!') && !pattern.contains(['*', '?'])
 }
 
+/// Whether ssh knows `keyword`: current keywords, and old ones it still accepts or ignores.
+pub fn is_known_keyword(keyword: &str) -> bool {
+    KEYWORDS.iter().chain(OLD_KEYWORDS).any(|known| known.eq_ignore_ascii_case(keyword))
+}
+
+/// Keywords ssh still reads (as aliases, ignored, or as "unsupported"), and those added by
+/// common vendor patches (Debian's and Fedora's GSSAPI key exchange, Apple's keychain).
+const OLD_KEYWORDS: &[&str] = &[
+    "ChallengeResponseAuthentication", "Cipher", "CompressionLevel", "DSAAuthentication", "FallBackToRsh",
+    "GlobalKnownHostsFile2", "GSSAPIClientIdentity", "GSSAPIKexAlgorithms", "GSSAPIKeyExchange",
+    "GSSAPIRenewalForcesRekey", "GSSAPIServerIdentity", "GSSAPITrustDns", "HostbasedAcceptedKeyTypes",
+    "HostbasedKeyTypes", "IdentityFile2", "Protocol", "PubkeyAcceptedKeyTypes", "RhostsRSAAuthentication",
+    "RSAAuthentication", "SkeyAuthentication", "SmartcardDevice", "TISAuthentication", "UseBlacklistedKeys",
+    "UseKeychain", "UsePrivilegedPort", "UseRoaming", "UseRsh", "UserKnownHostsFile2",
+];
+
 /// ssh_config keywords, used to tell commented-out directives from descriptions.
 const KEYWORDS: &[&str] = &[
     "Host", "Match", "AddKeysToAgent", "AddressFamily", "BatchMode", "BindAddress", "BindInterface",
@@ -238,12 +258,12 @@ const KEYWORDS: &[&str] = &[
     "LocalCommand", "LocalForward", "LogLevel", "LogVerbose", "MACs", "NoHostAuthenticationForLocalhost",
     "NumberOfPasswordPrompts", "ObscureKeystrokeTiming", "PasswordAuthentication", "PermitLocalCommand",
     "PermitRemoteOpen", "PKCS11Provider", "Port", "PreferredAuthentications", "ProxyCommand",
-    "ProxyJump", "ProxyUseFdpass", "PubkeyAcceptedAlgorithms", "PubkeyAuthentication", "RekeyLimit",
+    "ProxyJump", "ProxyUseFdpass", "PubkeyAcceptedAlgorithms", "PubkeyAuthentication", "RefuseConnection", "RekeyLimit",
     "RemoteCommand", "RemoteForward", "RequestTTY", "RequiredRSASize", "RevokedHostKeys",
     "SecurityKeyProvider", "SendEnv", "ServerAliveCountMax", "ServerAliveInterval", "SessionType",
     "SetEnv", "StdinNull", "StreamLocalBindMask", "StreamLocalBindUnlink", "StrictHostKeyChecking",
     "SyslogFacility", "TCPKeepAlive", "Tag", "Tunnel", "TunnelDevice", "UpdateHostKeys", "User",
-    "UserKnownHostsFile", "VerifyHostKeyDNS", "VisualHostKey", "XAuthLocation",
+    "UserKnownHostsFile", "VerifyHostKeyDNS", "VersionAddendum", "VisualHostKey", "WarnWeakCrypto", "XAuthLocation",
 ];
 
 #[cfg(test)]

@@ -542,7 +542,7 @@ mod tests {
         )
         .unwrap();
         let mut hops = Vec::new();
-        resolve(Destination::host("app"), &Files { user: Some(config), system: None }, 0, &mut hops);
+        resolve(Destination::host("app"), &Files { user: Some(config), ..Files::default() }, 0, &mut hops);
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             hops,

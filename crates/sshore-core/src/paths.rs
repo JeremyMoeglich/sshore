@@ -1,6 +1,9 @@
 //! Platform locations.
 
+use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub fn home_dir() -> Option<PathBuf> {
     std::env::home_dir()
@@ -53,7 +56,6 @@ pub fn remove_stale(prefix: &str, age: std::time::Duration) {
 
 /// Writes `bytes` to `file`, readable only by the user, creating its directory.
 pub fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -62,4 +64,76 @@ pub fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(file)?.write_all(bytes)
+}
+
+pub fn read(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    File::open(path).and_then(|mut file| file.read_to_end(&mut bytes)).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(bytes)
+}
+
+/// Keeps `bytes`, the content of `path` before sshore changed it, in `dir`, readable only by the
+/// user, as `<name>-<hash of path>-<time>.<extension>`. The newest `keep` per file are kept.
+pub fn backup(dir: &Path, path: &Path, bytes: &[u8], extension: &str, keep: usize) -> Result<(), String> {
+    let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    // files with the same name in different places keep separate backups
+    let prefix = format!("{stem}-{:08x}-", fnv1a(path.to_string_lossy().as_bytes()) as u32);
+    let millis = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+    let target = dir.join(format!("{prefix}{millis}.{extension}"));
+    // as private as sshore's other files, whatever the shared original allows
+    write_private(&target, bytes).map_err(|err| format!("backup {}: {err}", target.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut backups: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    backups.retain(|backup| {
+        let name = backup.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        name.strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(&format!(".{extension}")))
+            .is_some_and(|stamp| stamp.chars().all(|c| c.is_ascii_digit()))
+    });
+    // same-length timestamps sort numerically
+    backups.sort();
+    for old in backups.iter().rev().skip(keep) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
+}
+
+/// A stable hash for backup names.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Replaces `path` with `bytes` atomically, keeping its permissions, unless its content is no
+/// longer `original` (someone saved it meanwhile; their change must not be lost). The window
+/// between that check and the rename remains; neither KeePass clients nor editors lock files.
+pub fn replace(path: &Path, bytes: &[u8], original: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or_else(|| format!("{} has no directory", path.display()))?;
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = dir.join(format!(".{name}.sshore-{}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut file = File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let permissions = std::fs::metadata(path)?.permissions();
+        std::fs::set_permissions(&temp, permissions)
+    };
+    if let Err(err) = write() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{}: {err}", temp.display()));
+    }
+    if read(path)? != original {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{} changed while saving; nothing was written, try again", path.display()));
+    }
+    std::fs::rename(&temp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        format!("{}: {err}", path.display())
+    })
 }

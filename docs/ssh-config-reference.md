@@ -312,30 +312,18 @@ ssh has no notion of "a host". It only has patterns that match a typed name. Opt
 4. Duplicates: the same alias defined in several places is one entry that points to every defining block. The first block wins per keyword, so the details pane shows the evaluated values rather than any one block.
 5. Case: aliases are case-sensitive. **(verified)** Search can be case-insensitive, but `MyBox` and `mybox` are two different entries.
 
-### 3.2 Host editor fields (Form tier)
-Core: **HostName, User, Port, IdentityFile (+IdentitiesOnly), ProxyJump, auth mode, description comment.**
-
-Second tier:
-- forwards (Local/Remote/Dynamic)
-- ForwardAgent (with a warning)
-- RemoteCommand. Scoping it with `Match sessiontype shell` would be ideal, but older clients (Windows inbox 9.5, RHEL 9.9, Ubuntu 24.04) fail on the **whole file** because of it. Options:
-  - a separate alias (`Host foo-tmux`);
-  - sshore passes the command at launch (`ssh -t foo -- cmd`) and keeps it as `#@` metadata;
-  - write the `Match` form only when every client that reads the file is 10.0 or newer.
-- SetEnv
-- ServerAliveInterval
-
-Everything else goes in a **raw "other directives" area** that edits the block's remaining lines verbatim. This keeps the form small without losing anything.
+### 3.2 Host editor (implemented: `crates/sshore-core/src/edit.rs`, `crates/sshore/src/editor.rs`)
+Form fields: **name, description comment, file (changing it moves the host), HostName, User, Port, ProxyJump, auth mode, IdentityFile (+ IdentitiesOnly), the KeePass password.** Every other line of the block (comments included) is edited as text under "Other settings", so nothing is out of reach. Whole files, including `Host *`, `Match` blocks and `Include`s, are edited as text.
 
 The auth mode maps to native directives:
 
 | Mode | Directives |
 |---|---|
-| key | no directives, or `PasswordAuthentication no` |
-| password | `PubkeyAuthentication no` |
-| ask | defaults |
+| Key, then password | none (ssh's default) |
+| Key only | `PasswordAuthentication no`, `KbdInteractiveAuthentication no` |
+| Password | `PubkeyAuthentication no` |
 
-The password itself is resolved through the KDBX by title, as now.
+Candidates for more form fields, now in the text area: forwards, ForwardAgent (with a warning), SetEnv, ServerAliveInterval, and RemoteCommand. Scoping RemoteCommand with `Match sessiontype shell` would be ideal, but older clients (Windows inbox 9.5, RHEL 9.9, Ubuntu 24.04) fail on the **whole file** because of it; alternatives are a separate alias (`Host foo-tmux`) or sshore passing the command at launch (`ssh -t foo -- cmd`).
 
 ### 3.3 Details pane
 - Values come from sshore's own evaluation of the files (`crates/sshore-core/src/effective.rs`), never from `ssh -G`: it would run `Match exec` on every selection, give no provenance, and fail for every host on one bad line. Each value shows the file and line it comes from, or "default".
@@ -379,7 +367,7 @@ Reject everything else, specifically:
 - **File format:** LF line endings, **no BOM**, and mode 0600 for new files.
 - **Where new blocks go:** before the first wildcard or `Match` block, so they are not shadowed. Never inside an `Include`d file's conditional region.
 - **Version gate:** check every keyword, value and `Match` criterion sshore writes against the version floor of the clients that will read the file (§5). An unsupported one breaks *all* hosts on that machine, not just the edited one.
-- **Safe writes:** validate before committing a write: unknown keywords, a BOM and bad values make ssh refuse the whole file. Write atomically and keep the previous file to roll back to.
+- **Safe writes (implemented):** problems ssh would refuse (bad `Port`, unknown `Match` criteria, missing values) block saving; unknown keywords warn, since vendor builds add their own. A file changed on disk since editing began is not overwritten; writes go through symlinks, keep the file's permissions, replace it atomically, and keep the previous content in sshore's data directory (`config-backups`, newest 10 per file).
 
 ### 3.7 Things ssh_config cannot express
 These need sshore metadata or sshore settings:

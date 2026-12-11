@@ -1,0 +1,584 @@
+//! Editing in the details pane: a host's settings as a form, a config file as text.
+//!
+//! The host form shows what the host's own block says. While it is edited, the changed files are
+//! evaluated in memory, so empty fields show what applies instead and a value that another
+//! block overrides says so before anything is written.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use egui::{RichText, TextEdit, Ui};
+use sshore_core::config::ConfigFile;
+use sshore_core::edit::{self, AuthChoice, HostEdit, Loaded, Problem};
+use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source};
+use sshore_core::hosts::Hosts;
+use sshore_core::store;
+
+use crate::app::{Done, Lock, Sshore, display_path, source_label};
+use crate::icons::Icon;
+use crate::theme;
+
+pub(crate) enum Editor {
+    Host(Box<HostEditor>),
+    File(FileEditor),
+}
+
+impl Editor {
+    pub(crate) fn title(&self) -> String {
+        match self {
+            Self::Host(editor) => match &editor.existing {
+                Some((alias, _)) => format!("Edit {alias}"),
+                None => "New host".into(),
+            },
+            Self::File(editor) => format!("Edit {}", display_path(&editor.loaded.path)),
+        }
+    }
+
+    /// Whether anything was changed.
+    pub(crate) fn changed(&self) -> bool {
+        match self {
+            Self::Host(editor) => {
+                editor.existing.is_none() || editor.edit != editor.original || editor.file != editor.existing_file() || !editor.password.is_empty()
+            }
+            Self::File(editor) => editor.text != editor.loaded.config.to_text(),
+        }
+    }
+
+    /// Whether Save would write: changed, and nothing ssh would refuse.
+    pub(crate) fn can_save(&self) -> bool {
+        self.changed()
+            && match self {
+                Self::Host(editor) => editor.plan.as_ref().is_ok_and(|plan| !plan.problems.iter().any(|problem| problem.fatal)),
+                Self::File(editor) => !editor.problems.iter().any(|problem| problem.fatal),
+            }
+    }
+}
+
+/// What a save did: the host to select afterwards, if any.
+pub(crate) struct Saved {
+    pub alias: Option<String>,
+}
+
+pub(crate) struct HostEditor {
+    /// The host's alias and file before editing; `None` for a new host.
+    existing: Option<(String, PathBuf)>,
+    original: HostEdit,
+    edit: HostEdit,
+    /// The file the host is saved to; another than its current one moves it.
+    file: PathBuf,
+    /// The config files as read when editing began; saving refuses to overwrite later changes.
+    loaded: Vec<Loaded>,
+    /// A new password to save in KeePass; empty keeps the saved one.
+    password: String,
+    show_password: bool,
+    plan: Result<Plan, String>,
+    /// What `plan` was made for.
+    planned: Option<(HostEdit, PathBuf)>,
+    /// Delete was clicked once; the next click deletes.
+    delete_armed: bool,
+    /// Put the cursor into the name field at the next frame.
+    focus_name: bool,
+}
+
+/// The result of saving the form, worked out but not written.
+struct Plan {
+    /// New contents for loaded files (indexes into `loaded`), the host's file first.
+    writes: Vec<(usize, ConfigFile)>,
+    /// The host's file and its lines there (description excluded), counted from 0.
+    block: (PathBuf, Range<usize>),
+    /// What applies to the host with the changes.
+    effective: Effective,
+    /// Problems in the host's lines.
+    problems: Vec<Problem>,
+}
+
+fn load(hosts: &Hosts) -> Result<Vec<Loaded>, String> {
+    hosts.files().iter().map(|file| Loaded::read(file.path())).collect()
+}
+
+/// The first block naming `alias` in `config`: the one that defines it.
+fn find_block(config: &ConfigFile, alias: &str) -> Option<sshore_core::config::Block> {
+    config.blocks().into_iter().find(|block| block.host_patterns(config).is_some_and(|patterns| patterns.iter().any(|pattern| pattern == alias)))
+}
+
+impl HostEditor {
+    pub(crate) fn new_host(hosts: &Hosts, file: PathBuf) -> Result<Self, String> {
+        let loaded = load(hosts)?;
+        let mut editor = Self {
+            existing: None,
+            original: HostEdit::default(),
+            edit: HostEdit::default(),
+            file,
+            loaded,
+            password: String::new(),
+            show_password: false,
+            plan: Err(String::new()),
+            planned: None,
+            delete_armed: false,
+            focus_name: true,
+        };
+        editor.refresh(hosts);
+        Ok(editor)
+    }
+
+    pub(crate) fn edit_host(hosts: &Hosts, alias: &str) -> Result<Self, String> {
+        let host = hosts.find(alias).ok_or_else(|| format!("{alias} is no longer defined"))?;
+        let file = hosts.files()[host.file()].path().to_path_buf();
+        let loaded = load(hosts)?;
+        let config = &loaded.iter().find(|loaded| loaded.path == file).ok_or("the host's file is gone")?.config;
+        let block = find_block(config, alias).ok_or_else(|| format!("{alias} is no longer in {}; reload", display_path(&file)))?;
+        let original = HostEdit::read(config, &block, alias);
+        let mut editor = Self {
+            existing: Some((alias.to_string(), file.clone())),
+            edit: original.clone(),
+            original,
+            file,
+            loaded,
+            password: String::new(),
+            show_password: false,
+            plan: Err(String::new()),
+            planned: None,
+            delete_armed: false,
+            focus_name: false,
+        };
+        editor.refresh(hosts);
+        Ok(editor)
+    }
+
+    fn existing_file(&self) -> PathBuf {
+        self.existing.as_ref().map_or_else(|| self.file.clone(), |(_, file)| file.clone())
+    }
+
+    fn index(&self, path: &PathBuf) -> Result<usize, String> {
+        self.loaded.iter().position(|loaded| &loaded.path == path).ok_or_else(|| format!("{} is not an ssh config file here", display_path(path)))
+    }
+
+    /// Works the plan out again if the form changed.
+    fn refresh(&mut self, hosts: &Hosts) {
+        let current = (self.edit.clone(), self.file.clone());
+        if self.planned.as_ref() != Some(&current) {
+            self.plan = self.make_plan(hosts);
+            self.planned = Some(current);
+        }
+    }
+
+    fn make_plan(&self, hosts: &Hosts) -> Result<Plan, String> {
+        let alias = self.edit.alias.trim();
+        if alias.is_empty() {
+            return Err("Give the host a name: what you type after ssh.".into());
+        }
+        if alias.contains(|c: char| c.is_whitespace() || "*?!,#\"'\\".contains(c)) {
+            return Err("A host name cannot contain spaces or any of * ? ! , # \" ' \\.".into());
+        }
+        let renamed = self.existing.as_ref().is_none_or(|(old, _)| old != alias);
+        if renamed && let Some(other) = hosts.find(alias) {
+            return Err(format!("{alias} is already defined in {}.", display_path(hosts.files()[other.file()].path())));
+        }
+        let edit = HostEdit { alias: alias.to_string(), ..self.edit.clone() };
+        let target = self.index(&self.file)?;
+        let mut writes = Vec::new();
+        let (config, header) = match &self.existing {
+            Some((old, file)) if *file == self.file => {
+                let config = &self.loaded[target].config;
+                let block = find_block(config, old).ok_or("the host is no longer in its file; cancel and reload")?;
+                edit::save_host(config, Some(&block), &self.original, &edit)
+            }
+            Some((old, file)) => {
+                let source = self.index(file)?;
+                let config = &self.loaded[source].config;
+                let block = find_block(config, old).ok_or("the host is no longer in its file; cancel and reload")?;
+                writes.push((source, edit::remove_host(config, &block, old)));
+                edit::save_host(&self.loaded[target].config, None, &HostEdit::default(), &edit)
+            }
+            None => edit::save_host(&self.loaded[target].config, None, &HostEdit::default(), &edit),
+        };
+        let end = config.blocks().into_iter().find(|block| block.header() == header).map_or(header + 1, |block| block.body().end);
+        let problems = edit::check(&config).into_iter().filter(|problem| (header..end).contains(&problem.line)).collect();
+        writes.insert(0, (target, config));
+        let overlay = writes.iter().map(|(index, config)| (self.loaded[*index].path.clone(), config.to_text())).collect();
+        let effective = effective::evaluate(Destination::host(alias), &Files { overlay, ..Files::standard() });
+        Ok(Plan { writes, block: (self.file.clone(), header..end), effective, problems })
+    }
+
+    /// Lines outside the host's block that name it: jump hosts, `Match host` lists, other
+    /// blocks' `Host` patterns. As `config:9 (ProxyJump)`.
+    fn references(&self) -> Vec<String> {
+        let Some((alias, file)) = &self.existing else { return Vec::new() };
+        let mut found = Vec::new();
+        for loaded in &self.loaded {
+            let own = (&loaded.path == file).then(|| find_block(&loaded.config, alias).map(|block| block.header()..block.body().end)).flatten();
+            for (index, line) in loaded.config.lines().iter().enumerate() {
+                let Some((keyword, args)) = line.directive() else { continue };
+                if own.as_ref().is_some_and(|own| own.contains(&index))
+                    || !["proxyjump", "match", "host"].contains(&keyword.to_ascii_lowercase().as_str())
+                {
+                    continue;
+                }
+                let names = args.iter().flat_map(|arg| arg.split(',')).map(|name| {
+                    let name = name.trim_start_matches('!').trim_start_matches("ssh://");
+                    let name = name.rsplit_once('@').map_or(name, |(_, host)| host);
+                    name.split(':').next().unwrap_or_default()
+                });
+                if names.into_iter().any(|name| name == alias) {
+                    found.push(format!("{} ({keyword})", source_label(&Source::Line { file: loaded.path.clone(), line: index + 1 })));
+                }
+            }
+        }
+        found
+    }
+
+    /// Writes the plan, and changes KeePass as needed in the background.
+    fn save(&mut self, app: &mut Sshore) -> Result<Saved, String> {
+        let plan = self.plan.as_ref().map_err(Clone::clone)?;
+        if plan.problems.iter().any(|problem| problem.fatal) {
+            return Err("Fix the problems marked in red first.".into());
+        }
+        for (written, (index, config)) in plan.writes.iter().enumerate() {
+            if let Err(err) = self.loaded[*index].write(config) {
+                // a move wrote the new place but could not remove the old one
+                return Err(if written > 0 { format!("{err}. The host was added to its new file but is still in the old one.") } else { err });
+            }
+        }
+        let alias = self.edit.alias.trim().to_string();
+        let user = plan.effective.user();
+        let rename = self.existing.as_ref().map(|(old, _)| old.clone()).filter(|old| *old != alias);
+        let password = std::mem::take(&mut self.password);
+        if let (Lock::Unlocked(unlocked), Some(config)) = (&app.lock, app.settings.store.clone())
+            && (rename.is_some() || !password.is_empty())
+        {
+            let key = unlocked.key.clone();
+            let alias = alias.clone();
+            app.worker.spawn(move || {
+                let mut result = Ok(());
+                if let Some(old) = rename {
+                    result = store::rename_host(&config, &key, &old, &alias).map(drop).map_err(|err| format!("KeePass entries not renamed: {err}"));
+                }
+                if result.is_ok() && !password.is_empty() {
+                    result = store::save_password(&config, &key, &alias, &user, &password).map(drop).map_err(|err| format!("Password not saved: {err}"));
+                }
+                Done::StoreChanged(result)
+            });
+        } else if let Some(old) = &rename
+            && app.settings.store.as_ref().is_some_and(|config| {
+                store::Index::load(config).is_some_and(|entries| entries.iter().any(|entry| entry.title == *old || entry.title.ends_with(&format!("@{old}"))))
+            })
+        {
+            app.error(format!("The saved password is still under \"{old}\" in KeePass: unlock and rename the host again, or rename the entry yourself."));
+        }
+        Ok(Saved { alias: Some(alias) })
+    }
+
+    fn delete(&mut self) -> Result<Saved, String> {
+        let Some((alias, file)) = &self.existing else {
+            return Ok(Saved { alias: None });
+        };
+        let index = self.index(file)?;
+        let config = &self.loaded[index].config;
+        let block = find_block(config, alias).ok_or("the host is no longer in its file; reload")?;
+        self.loaded[index].write(&edit::remove_host(config, &block, alias))?;
+        Ok(Saved { alias: None })
+    }
+
+    fn show(&mut self, app: &mut Sshore, ui: &mut Ui) -> Option<Saved> {
+        self.refresh(app.hosts());
+        let palette = theme::palette(ui);
+        let width = ui.available_width() - 140.0 - 12.0 - 32.0;
+        let hint = |text: &str| RichText::new(text).color(palette.faint);
+
+        theme::section(ui, "Host");
+        theme::card(ui, |ui| {
+            theme::form_row(ui, true, "Name", |ui| {
+                let name = theme::text_edit(ui, TextEdit::singleline(&mut self.edit.alias).hint_text(hint("What you type after ssh")), None, width);
+                if std::mem::take(&mut self.focus_name) {
+                    name.request_focus();
+                }
+                if self.existing.as_ref().is_some_and(|(old, _)| old != self.edit.alias.trim()) {
+                    let references = self.references();
+                    if !references.is_empty() {
+                        theme::note(ui, &format!("The old name stays in {}; change those yourself if needed.", references.join(", ")), palette.warning);
+                    }
+                }
+                if let Some((old, file)) = &self.existing
+                    && let Some(loaded) = self.loaded.iter().find(|loaded| &loaded.path == file)
+                    && let Some(block) = find_block(&loaded.config, old)
+                {
+                    let others: Vec<&String> = block.host_patterns(&loaded.config).unwrap_or_default().iter().filter(|pattern| *pattern != old).collect();
+                    if !others.is_empty() {
+                        let others: Vec<&str> = others.iter().map(|pattern| pattern.as_str()).collect();
+                        theme::note(ui, &format!("Its settings are shared with {}: they are one Host line.", others.join(", ")), palette.muted);
+                    }
+                }
+            });
+            theme::form_row(ui, false, "Description", |ui| {
+                theme::text_edit(
+                    ui,
+                    TextEdit::multiline(&mut self.edit.description).desired_rows(1).hint_text(hint("A comment above the Host line")),
+                    None,
+                    width,
+                );
+            });
+            theme::form_row(ui, false, "File", |ui| {
+                let selected = display_path(&self.file);
+                egui::ComboBox::from_id_salt("host-file").width(width).selected_text(selected).show_ui(ui, |ui| {
+                    for loaded in &self.loaded {
+                        ui.selectable_value(&mut self.file, loaded.path.clone(), display_path(&loaded.path));
+                    }
+                });
+                if self.existing.as_ref().is_some_and(|(_, file)| *file != self.file) {
+                    theme::note(ui, "Saving moves the host into this file.", palette.muted);
+                }
+            });
+        });
+
+        let plan = self.plan.as_ref().ok();
+        theme::section(ui, "Connection");
+        theme::card(ui, |ui| {
+            let fields: [(&str, &str, &mut String, &str); 4] = [
+                ("Host name", "hostname", &mut self.edit.host_name, "Name or address to connect to"),
+                ("User", "user", &mut self.edit.user, "User to log in as"),
+                ("Port", "port", &mut self.edit.port, "22"),
+                ("Jump hosts", "proxyjump", &mut self.edit.jumps, "Hosts to connect through, e.g. bastion"),
+            ];
+            for (index, (label, key, text, fallback)) in fields.into_iter().enumerate() {
+                theme::form_row(ui, index == 0, label, |ui| {
+                    let placeholder = plan.and_then(|plan| inherited(plan, key)).unwrap_or_else(|| fallback.to_string());
+                    theme::text_edit(ui, TextEdit::singleline(text).hint_text(hint(&placeholder)), None, width);
+                    if let Some(plan) = plan {
+                        value_notes(ui, plan, key, !text.trim().is_empty());
+                    }
+                });
+            }
+            theme::form_row(ui, false, "Authentication", |ui| {
+                let options = [(AuthChoice::KeyThenPassword, "Key, then password"), (AuthChoice::KeyOnly, "Key only"), (AuthChoice::Password, "Password")];
+                theme::segmented(ui, &mut self.edit.auth, &options);
+                if let Some(plan) = plan {
+                    let applies = Auth::of(&plan.effective);
+                    let chosen = match self.edit.auth {
+                        AuthChoice::KeyThenPassword => Auth::KeyThenPassword,
+                        AuthChoice::KeyOnly => Auth::KeyOnly,
+                        AuthChoice::Password => Auth::PasswordOnly,
+                    };
+                    if applies != chosen {
+                        theme::note(
+                            ui,
+                            &format!("Applies: {}, because of settings elsewhere (see Settings when not editing).", applies.describe()),
+                            palette.warning,
+                        );
+                    }
+                }
+            });
+            theme::form_row(ui, false, "Keys", |ui| {
+                let placeholder = plan.map_or_else(String::new, inherited_keys);
+                theme::text_edit(ui, TextEdit::multiline(&mut self.edit.identity_files).desired_rows(1).hint_text(hint(&placeholder)), None, width);
+                ui.checkbox(&mut self.edit.identities_only, "Only these keys, not others from the agent");
+                if let Some(plan) = plan {
+                    value_notes(ui, plan, "identityfile", false);
+                }
+            });
+            if let Some(user) = plan.map(|plan| plan.effective.user()) {
+                password_row(app, ui, (&mut self.password, &mut self.show_password), self.edit.alias.trim(), &user, width);
+            }
+        });
+
+        theme::section(ui, "Other settings");
+        theme::card(ui, |ui| {
+            ui.add_space(8.0);
+            let edit = TextEdit::multiline(&mut self.edit.other)
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(4)
+                .hint_text(hint("Any other ssh_config lines for this host, e.g. ForwardAgent yes"));
+            theme::text_edit(ui, edit, None, ui.available_width());
+            ui.add_space(4.0);
+            match &self.plan {
+                Ok(plan) => {
+                    for problem in &plan.problems {
+                        theme::note(ui, &problem.message, if problem.fatal { palette.danger } else { palette.warning });
+                    }
+                }
+                Err(err) if !err.is_empty() => theme::note(ui, err, palette.danger),
+                Err(_) => {}
+            }
+            ui.add_space(4.0);
+        });
+
+        let mut saved = None;
+        if self.existing.is_some() {
+            ui.add_space(16.0);
+            let (label, kind) = if self.delete_armed { ("Click again to delete", theme::Kind::Danger) } else { ("Delete host", theme::Kind::Secondary) };
+            if self.delete_armed {
+                let references = self.references();
+                if !references.is_empty() {
+                    theme::note(ui, &format!("Still named by {}; those lines stay as they are.", references.join(", ")), palette.warning);
+                    ui.add_space(4.0);
+                }
+            }
+            if theme::button(ui, kind, Some(Icon::Trash), label).clicked() {
+                if self.delete_armed {
+                    match self.delete() {
+                        Ok(done) => saved = Some(done),
+                        Err(err) => app.error(err),
+                    }
+                }
+                self.delete_armed = !self.delete_armed;
+            }
+        }
+        saved
+    }
+}
+
+/// The KeePass password: what is saved, and a field for a new one.
+fn password_row(app: &Sshore, ui: &mut Ui, (password, show_password): (&mut String, &mut bool), alias: &str, user: &str, width: f32) {
+    let palette = theme::palette(ui);
+    let Some(config) = &app.settings.store else {
+        return;
+    };
+    theme::form_row(ui, false, "Password", |ui| match &app.lock {
+        Lock::Unlocked(unlocked) => {
+            let entry =
+                unlocked.decrypted.contents.entries(&config.group).and_then(|entries| store::find_entry(entries, alias, user).map(|entry| entry.title.clone()));
+            let placeholder = match &entry {
+                Some(title) => format!("Saved in KeePass entry \"{title}\"; type to replace"),
+                None => "Not saved; type it to save it in KeePass".into(),
+            };
+            let edit = TextEdit::singleline(password).password(!*show_password).hint_text(RichText::new(placeholder).color(palette.faint));
+            let toggle = if *show_password { (Icon::EyeOff, "Hide password") } else { (Icon::Eye, "Show password") };
+            if theme::text_edit_with(ui, edit, None, Some(toggle), width).1 {
+                *show_password = !*show_password;
+            }
+        }
+        _ => theme::note(ui, "Unlock KeePass to see or change the saved password.", palette.muted),
+    });
+}
+
+/// What applies to `key` when the form leaves it empty, and where it comes from.
+fn inherited(plan: &Plan, key: &str) -> Option<String> {
+    let effective = &plan.effective;
+    let value = match key {
+        "hostname" => effective.host_name(),
+        "user" => effective.user(),
+        "port" => effective.port(),
+        _ => effective.get(key)?.text(),
+    };
+    let source = effective.get(key).map_or(Source::Default, |value| value.source.clone());
+    Some(format!("{value} · {}", source_label(&source)))
+}
+
+fn inherited_keys(plan: &Plan) -> String {
+    let files: Vec<String> = plan.effective.identity_files().iter().filter(|file| file.is_file()).map(|file| display_path(file)).collect();
+    if files.is_empty() { "Key files; none of ssh's defaults exist".into() } else { format!("{} · inherited", files.join(", ")) }
+}
+
+fn in_block(plan: &Plan, source: &Source) -> bool {
+    matches!(source, Source::Line { file, line } if *file == plan.block.0 && plan.block.1.contains(&(line - 1)))
+}
+
+/// Under a field: that another block's value wins over the one entered, and what conditions
+/// may set.
+fn value_notes(ui: &mut Ui, plan: &Plan, key: &str, set_here: bool) {
+    let palette = theme::palette(ui);
+    let effective = &plan.effective;
+    let winner = match key {
+        // a ProxyCommand found first excludes ProxyJump
+        "proxyjump" => effective.get("proxycommand").or_else(|| effective.get(key)),
+        _ => effective.get(key),
+    };
+    if set_here
+        && let Some(winner) = winner
+        && !in_block(plan, &winner.source)
+    {
+        let value = if winner.key == key { effective.expand(winner) } else { format!("{} {}", winner.keyword, winner.text()) };
+        theme::note(ui, &format!("Not applied: {} sets {value} first.", source_label(&winner.source)), palette.warning);
+    }
+    for alternative in effective.alternatives_for(key) {
+        let text = format!("{}, if {} · {}", effective.expand(&alternative.value), alternative.condition, source_label(&alternative.value.source));
+        theme::note(ui, &text, palette.muted);
+    }
+}
+
+pub(crate) struct FileEditor {
+    loaded: Loaded,
+    text: String,
+    problems: Vec<Problem>,
+    /// The text `problems` are for.
+    checked: String,
+}
+
+impl FileEditor {
+    pub(crate) fn open(path: &std::path::Path) -> Result<Self, String> {
+        let loaded = Loaded::read(path)?;
+        let text = loaded.config.to_text();
+        let problems = edit::check(&loaded.config);
+        Ok(Self { checked: text.clone(), text, loaded, problems })
+    }
+
+    fn save(&mut self) -> Result<Saved, String> {
+        if self.problems.iter().any(|problem| problem.fatal) {
+            return Err("Fix the problems marked in red first.".into());
+        }
+        self.loaded.write(&ConfigFile::parse(&self.text))?;
+        Ok(Saved { alias: None })
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        if self.checked != self.text {
+            self.problems = edit::check(&ConfigFile::parse(&self.text));
+            self.checked = self.text.clone();
+        }
+        let palette = theme::palette(ui);
+        ui.add_space(12.0);
+        // above the text, so they stay in sight in a long file
+        for problem in &self.problems {
+            let color = if problem.fatal { palette.danger } else { palette.warning };
+            theme::note(ui, &format!("Line {}: {}", problem.line + 1, problem.message), color);
+        }
+        if !self.problems.is_empty() {
+            ui.add_space(6.0);
+        }
+        let edit = TextEdit::multiline(&mut self.text).font(egui::TextStyle::Monospace).code_editor().desired_rows(24);
+        theme::text_edit(ui, edit, None, ui.available_width());
+    }
+}
+
+impl Sshore {
+    /// Draws the editor; closes it once it saved (or deleted), then selects what it saved.
+    pub(crate) fn show_editor(&mut self, ui: &mut Ui) {
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        let saved = match &mut editor {
+            Editor::Host(host) => host.show(self, ui),
+            Editor::File(file) => {
+                file.show(ui);
+                None
+            }
+        };
+        self.editor = Some(editor);
+        if let Some(saved) = saved {
+            self.finish_editing(saved);
+        }
+    }
+
+    /// Saves what the editor holds.
+    pub(crate) fn save_editor(&mut self) {
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        let saved = match &mut editor {
+            Editor::Host(host) => host.save(self),
+            Editor::File(file) => file.save(),
+        };
+        self.editor = Some(editor);
+        match saved {
+            Ok(saved) => self.finish_editing(saved),
+            Err(err) => self.error(err),
+        }
+    }
+
+    fn finish_editing(&mut self, saved: Saved) {
+        self.editor = None;
+        self.reload_quietly();
+        if let Some(alias) = saved.alias {
+            self.select_host(alias);
+        }
+    }
+}

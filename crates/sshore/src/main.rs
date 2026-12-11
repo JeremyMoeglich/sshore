@@ -1,4 +1,5 @@
 mod app;
+mod editor;
 mod icons;
 mod store_dialog;
 mod theme;

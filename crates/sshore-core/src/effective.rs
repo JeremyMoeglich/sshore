@@ -97,16 +97,29 @@ impl<'a> Destination<'a> {
 }
 
 /// The config files ssh reads.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Files {
     pub user: Option<PathBuf>,
     pub system: Option<PathBuf>,
+    /// Texts read in place of the files at these paths: edits not saved yet.
+    pub overlay: Vec<(PathBuf, String)>,
 }
 
 impl Files {
     /// `~/.ssh/config` and the platform's system config.
     pub fn standard() -> Self {
-        Self { user: user_config(), system: system_config() }
+        Self { user: user_config(), system: system_config(), overlay: Vec::new() }
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match self.overlay.iter().find(|(overlaid, _)| overlaid == path) {
+            Some((_, text)) => Ok(text.as_bytes().to_vec()),
+            None => std::fs::read(path),
+        }
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.overlay.iter().any(|(overlaid, _)| overlaid == path) || path.exists()
     }
 }
 
@@ -335,16 +348,16 @@ impl Walk {
     fn read_all(&mut self, files: &Files, conditions: &[String]) {
         for path in [&files.user, &files.system].into_iter().flatten() {
             let base = path.parent().unwrap_or(Path::new("")).to_path_buf();
-            if path.exists() {
-                self.read_file(path, &base, 0, conditions);
+            if files.exists(path) {
+                self.read_file(files, path, &base, 0, conditions);
             }
         }
     }
 
     /// Reads `path` with `conditions` holding for all of it. Relative includes resolve against
     /// `base`, the directory of the top config file.
-    fn read_file(&mut self, path: &Path, base: &Path, depth: usize, conditions: &[String]) {
-        let config = match std::fs::read(path).map(String::from_utf8) {
+    fn read_file(&mut self, files: &Files, path: &Path, base: &Path, depth: usize, conditions: &[String]) {
+        let config = match files.read(path).map(String::from_utf8) {
             Ok(Ok(text)) => ConfigFile::parse(&text),
             Ok(Err(_)) => return self.error(format!("{}: not valid UTF-8", path.display())),
             Err(err) => return self.error(format!("{}: {err}", path.display())),
@@ -376,7 +389,7 @@ impl Walk {
                 }
                 // the included file's blocks end with it; this block applies again after it
                 for included in include_paths(args, base) {
-                    self.read_file(&included, base, depth + 1, &conditions);
+                    self.read_file(files, &included, base, depth + 1, &conditions);
                 }
                 continue;
             }
@@ -525,6 +538,11 @@ fn list_match(subject: &str, list: &str, lowercase: bool) -> bool {
         }
     }
     matched
+}
+
+/// [`list_match`] for keywords, as `IgnoreUnknown` compares them: lowercase.
+pub(crate) fn pattern_list_match(subject: &str, list: &str) -> bool {
+    list_match(subject, list, true)
 }
 
 /// `*` matches any run of characters, `?` one character.
@@ -684,7 +702,7 @@ mod tests {
     }
 
     fn files(config: &Path) -> Files {
-        Files { user: Some(config.to_path_buf()), system: None }
+        Files { user: Some(config.to_path_buf()), ..Files::default() }
     }
 
     fn value(effective: &Effective, key: &str) -> Option<String> {
