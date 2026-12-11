@@ -1,0 +1,275 @@
+//! Lossless `ssh_config` model.
+//!
+//! Every line keeps its original text, so writing a [`ConfigFile`] back reproduces the input
+//! except for normalisations: UTF-8 without byte-order mark, `\n` line endings, and a final
+//! newline. Structure such as host blocks and their descriptions is derived from the lines,
+//! never stored separately.
+
+use std::ops::Range;
+
+/// One physical line of an `ssh_config` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    text: String,
+    kind: LineKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineKind {
+    Blank,
+    /// `#` comment; holds the text after `#` with surrounding whitespace trimmed.
+    Comment(String),
+    /// `Keyword args...` or `Keyword=args...`
+    Directive { keyword: String, args: Vec<String> },
+}
+
+impl Line {
+    pub fn parse(text: &str) -> Self {
+        let content = text.trim();
+        let kind = if content.is_empty() {
+            LineKind::Blank
+        } else if let Some(comment) = content.strip_prefix('#') {
+            LineKind::Comment(comment.trim().to_string())
+        } else {
+            let (keyword, rest) = split_keyword(content);
+            LineKind::Directive { keyword: keyword.to_string(), args: split_args(rest) }
+        };
+        Self { text: text.to_string(), kind }
+    }
+
+    /// The line as written, without line ending.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn kind(&self) -> &LineKind {
+        &self.kind
+    }
+
+    /// The directive's keyword and arguments, if this line is a directive.
+    pub fn directive(&self) -> Option<(&str, &[String])> {
+        match &self.kind {
+            LineKind::Directive { keyword, args } => Some((keyword, args)),
+            _ => None,
+        }
+    }
+
+    fn is_keyword(&self, name: &str) -> bool {
+        self.directive().is_some_and(|(keyword, _)| keyword.eq_ignore_ascii_case(name))
+    }
+}
+
+/// `Keyword value`, `Keyword=value` and `Keyword = value` are all valid.
+fn split_keyword(content: &str) -> (&str, &str) {
+    let end = content.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(content.len());
+    let rest = content[end..].trim_start();
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    (&content[..end], rest)
+}
+
+/// Splits arguments like OpenSSH does: whitespace separated, `"..."` and `'...'` quote,
+/// a backslash escapes a quote or backslash.
+fn split_args(rest: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut quote: Option<char> = None;
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if matches!(chars.peek(), Some('"' | '\'' | '\\')) => {
+                current.push(chars.next().unwrap());
+                in_arg = true;
+            }
+            '"' | '\'' if quote == Some(c) => quote = None,
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
+                in_arg = true;
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if in_arg {
+                    args.push(std::mem::take(&mut current));
+                    in_arg = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_arg = true;
+            }
+        }
+    }
+    if in_arg {
+        args.push(current);
+    }
+    args
+}
+
+/// A parsed `ssh_config` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigFile {
+    lines: Vec<Line>,
+}
+
+impl ConfigFile {
+    pub fn parse(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        Self { lines: text.lines().map(Line::parse).collect() }
+    }
+
+    pub fn lines(&self) -> &[Line] {
+        &self.lines
+    }
+
+    /// The file's text: every line followed by `\n`.
+    pub fn to_text(&self) -> String {
+        self.lines.iter().flat_map(|line| [line.text(), "\n"]).collect()
+    }
+
+    /// `Host` and `Match` blocks in file order.
+    pub fn blocks(&self) -> Vec<Block> {
+        let headers: Vec<usize> = (0..self.lines.len())
+            .filter(|&i| self.lines[i].is_keyword("Host") || self.lines[i].is_keyword("Match"))
+            .collect();
+        headers
+            .iter()
+            .enumerate()
+            .map(|(n, &header)| {
+                let end = headers.get(n + 1).copied().unwrap_or(self.lines.len());
+                Block { header, body: header + 1..end, description: self.description_above(header) }
+            })
+            .collect()
+    }
+
+    /// Contiguous plain comment lines directly above `header` (no blank line in between),
+    /// excluding commented-out directives and `#@` metadata.
+    fn description_above(&self, header: usize) -> Range<usize> {
+        let mut start = header;
+        while start > 0 {
+            match self.lines[start - 1].kind() {
+                LineKind::Comment(text) if is_description_text(text) && !self.lines[start - 1].text.trim_start().starts_with("#@") => {
+                    start -= 1
+                }
+                _ => break,
+            }
+        }
+        start..header
+    }
+}
+
+fn is_description_text(text: &str) -> bool {
+    let (word, rest) = split_keyword(text);
+    // "#HostName foo" is a disabled directive, not a description
+    !(KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) && !rest.is_empty())
+}
+
+/// A `Host` or `Match` block: the header line plus following lines up to the next header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    header: usize,
+    body: Range<usize>,
+    description: Range<usize>,
+}
+
+impl Block {
+    pub fn header(&self) -> usize {
+        self.header
+    }
+
+    pub fn body(&self) -> Range<usize> {
+        self.body.clone()
+    }
+
+    pub fn description_lines(&self) -> Range<usize> {
+        self.description.clone()
+    }
+
+    /// Host patterns for a `Host` block, `None` for `Match`.
+    pub fn host_patterns<'a>(&self, file: &'a ConfigFile) -> Option<&'a [String]> {
+        let line = &file.lines[self.header];
+        line.is_keyword("Host").then(|| line.directive().map(|(_, args)| args)).flatten()
+    }
+
+    /// `Host *` or `Match all`: the block applies to every connection.
+    pub fn matches_all(&self, file: &ConfigFile) -> bool {
+        match file.lines[self.header].directive() {
+            Some((keyword, [arg])) if keyword.eq_ignore_ascii_case("Host") => arg == "*",
+            Some((keyword, [arg])) if keyword.eq_ignore_ascii_case("Match") => arg.eq_ignore_ascii_case("all"),
+            _ => false,
+        }
+    }
+
+    /// The description comment joined with newlines.
+    pub fn description(&self, file: &ConfigFile) -> String {
+        file.lines[self.description.clone()]
+            .iter()
+            .filter_map(|line| match line.kind() {
+                LineKind::Comment(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Directives inside the block (not the header).
+    pub fn directives<'a>(&self, file: &'a ConfigFile) -> impl Iterator<Item = (&'a str, &'a [String])> {
+        file.lines[self.body.clone()].iter().filter_map(Line::directive)
+    }
+}
+
+/// `true` for a concrete alias, `false` for wildcard or negated patterns.
+pub fn is_concrete_pattern(pattern: &str) -> bool {
+    !pattern.starts_with('!') && !pattern.contains(['*', '?'])
+}
+
+/// ssh_config keywords, used to tell commented-out directives from descriptions.
+const KEYWORDS: &[&str] = &[
+    "Host", "Match", "AddKeysToAgent", "AddressFamily", "BatchMode", "BindAddress", "BindInterface",
+    "CanonicalDomains", "CanonicalizeFallbackLocal", "CanonicalizeHostname", "CanonicalizeMaxDots",
+    "CanonicalizePermittedCNAMEs", "CASignatureAlgorithms", "CertificateFile", "ChannelTimeout",
+    "CheckHostIP", "Ciphers", "ClearAllForwardings", "Compression", "ConnectionAttempts",
+    "ConnectTimeout", "ControlMaster", "ControlPath", "ControlPersist", "DynamicForward",
+    "EnableEscapeCommandline", "EnableSSHKeysign", "EscapeChar", "ExitOnForwardFailure",
+    "FingerprintHash", "ForkAfterAuthentication", "ForwardAgent", "ForwardX11",
+    "ForwardX11Timeout", "ForwardX11Trusted", "GatewayPorts", "GlobalKnownHostsFile",
+    "GSSAPIAuthentication", "GSSAPIDelegateCredentials", "HashKnownHosts", "HostbasedAcceptedAlgorithms",
+    "HostbasedAuthentication", "HostKeyAlgorithms", "HostKeyAlias", "HostName", "IdentitiesOnly",
+    "IdentityAgent", "IdentityFile", "IgnoreUnknown", "Include", "IPQoS",
+    "KbdInteractiveAuthentication", "KbdInteractiveDevices", "KexAlgorithms", "KnownHostsCommand",
+    "LocalCommand", "LocalForward", "LogLevel", "LogVerbose", "MACs", "NoHostAuthenticationForLocalhost",
+    "NumberOfPasswordPrompts", "ObscureKeystrokeTiming", "PasswordAuthentication", "PermitLocalCommand",
+    "PermitRemoteOpen", "PKCS11Provider", "Port", "PreferredAuthentications", "ProxyCommand",
+    "ProxyJump", "ProxyUseFdpass", "PubkeyAcceptedAlgorithms", "PubkeyAuthentication", "RekeyLimit",
+    "RemoteCommand", "RemoteForward", "RequestTTY", "RequiredRSASize", "RevokedHostKeys",
+    "SecurityKeyProvider", "SendEnv", "ServerAliveCountMax", "ServerAliveInterval", "SessionType",
+    "SetEnv", "StdinNull", "StreamLocalBindMask", "StreamLocalBindUnlink", "StrictHostKeyChecking",
+    "SyslogFacility", "TCPKeepAlive", "Tag", "Tunnel", "TunnelDevice", "UpdateHostKeys", "User",
+    "UserKnownHostsFile", "VerifyHostKeyDNS", "VisualHostKey", "XAuthLocation",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "# global\nInclude shared.conf\n\n# Build server\n# second line\nHost build b2 *.lan\n  HostName=10.0.0.5\n\tUser \"build user\"\n#HostName old\nHost *\n  ServerAliveInterval 30\n";
+
+    #[test]
+    fn round_trips_text() {
+        assert_eq!(ConfigFile::parse(SAMPLE).to_text(), SAMPLE);
+        // normalised: no BOM, LF line endings, final newline
+        assert_eq!(ConfigFile::parse("\u{feff}Host a\r\n  User b").to_text(), "Host a\n  User b\n");
+    }
+
+    #[test]
+    fn parses_directives_and_blocks() {
+        let file = ConfigFile::parse(SAMPLE);
+        let blocks = file.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].host_patterns(&file).unwrap(), ["build", "b2", "*.lan"]);
+        assert_eq!(blocks[0].description(&file), "Build server\nsecond line");
+        let directives: Vec<_> = blocks[0].directives(&file).collect();
+        assert_eq!(directives[0], ("HostName", &["10.0.0.5".to_string()][..]));
+        assert_eq!(directives[1], ("User", &["build user".to_string()][..]));
+        // the commented-out directive above `Host *` is not a description
+        assert_eq!(blocks[1].description(&file), "");
+    }
+}

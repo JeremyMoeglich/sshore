@@ -1,0 +1,13 @@
+[package]
+name = "sshore"
+description = "A small SSH connection manager on top of OpenSSH's ssh_config"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sshore-core.workspace = true
+egui = "0.38"
+egui_software_backend = { path = "../../vendor/egui_software_backend" }
+pollster = "1"
+rfd = "0.18"

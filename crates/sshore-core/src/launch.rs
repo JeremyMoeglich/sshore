@@ -1,0 +1,143 @@
+//! Opening the user's terminal running `sshore connect <alias>`, and their editor.
+//!
+//! The terminal runs sshore itself rather than `ssh`, so anything sshore needs to set up for
+//! ssh happens inside the terminal. That works even with terminals whose new windows are
+//! created by an already running server process that never sees our environment.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::handover::Token;
+use crate::settings::Settings;
+
+/// Opens a new terminal window running `sshore connect [--handover <token>] <alias>`.
+pub fn open_in_terminal(alias: &str, handover: Option<&Token>, settings: &Settings) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|err| format!("cannot find sshore's own executable: {err}"))?;
+    let mut cmd: Vec<OsString> = vec![exe.into(), "connect".into()];
+    if let Some(token) = handover {
+        cmd.extend(["--handover".into(), token.to_string().as_str().into()]);
+    }
+    cmd.push(alias.into());
+    let mut command = terminal_command(&cmd, settings)?;
+    spawn_detached(&mut command)
+}
+
+/// Opens `file` in the editor from the settings, or the system's default application for it.
+pub fn open_in_editor(file: &Path, settings: &Settings) -> Result<(), String> {
+    let file = [file.as_os_str().to_os_string()];
+    let mut command = match settings.editor.trim() {
+        "" => platform_opener(&file),
+        template => from_template(template, "{file}", &file),
+    };
+    spawn_detached(&mut command)
+}
+
+fn terminal_command(cmd: &[OsString], settings: &Settings) -> Result<Command, String> {
+    match settings.terminal.trim() {
+        "" => platform_terminal(cmd),
+        template => Ok(from_template(template, "{cmd}", cmd)),
+    }
+}
+
+/// `kitty -- {cmd}`: whitespace-separated words; `placeholder` expands to `args`, which are
+/// appended when the template does not contain it. `template` must not be empty.
+fn from_template(template: &str, placeholder: &str, args: &[OsString]) -> Command {
+    let mut words = template.split_whitespace();
+    let mut command = Command::new(words.next().unwrap_or_default());
+    let mut placed = false;
+    for word in words {
+        if word == placeholder {
+            command.args(args);
+            placed = true;
+        } else {
+            command.arg(word);
+        }
+    }
+    if !placed {
+        command.args(args);
+    }
+    command
+}
+
+fn platform_opener(file: &[OsString]) -> Command {
+    // ssh config files usually have no extension, so ask for a text editor where possible.
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("notepad", &[])
+    } else if cfg!(target_os = "macos") {
+        ("open", &["-t"])
+    } else {
+        ("xdg-open", &[])
+    };
+    let mut command = Command::new(program);
+    command.args(args).args(file);
+    command
+}
+
+#[cfg(windows)]
+fn platform_terminal(cmd: &[OsString]) -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    // A new console opens in the user's default terminal (Windows Terminal or conhost).
+    let mut command = Command::new(&cmd[0]);
+    command.args(&cmd[1..]).creation_flags(CREATE_NEW_CONSOLE);
+    Ok(command)
+}
+
+#[cfg(not(windows))]
+fn platform_terminal(cmd: &[OsString]) -> Result<Command, String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(terminal) = std::env::var_os("TERMINAL") {
+        candidates.push(terminal.to_string_lossy().into_owned());
+    }
+    candidates.extend(
+        [
+            "xdg-terminal-exec", "x-terminal-emulator", "ghostty", "kitty", "wezterm", "alacritty", "foot",
+            "konsole", "gnome-terminal", "ptyxis", "xfce4-terminal", "xterm",
+        ]
+        .map(String::from),
+    );
+    for candidate in &candidates {
+        let Some(path) = find_in_path(candidate) else { continue };
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut command = Command::new(&path);
+        command.args(terminal_args(&name)).args(cmd);
+        return Ok(command);
+    }
+    Err("no terminal found; set one in Settings, e.g. `kitty -- {cmd}`".into())
+}
+
+/// Arguments that precede the command for known terminals.
+#[cfg(not(windows))]
+fn terminal_args(name: &str) -> &'static [&'static str] {
+    match name {
+        "xdg-terminal-exec" | "kitty" | "foot" => &[],
+        "wezterm" => &["start", "--"],
+        "gnome-terminal" | "ptyxis" => &["--"],
+        "xfce4-terminal" => &["-x"],
+        _ => &["-e"],
+    }
+}
+
+fn find_in_path(program: &str) -> Option<PathBuf> {
+    let program = Path::new(program);
+    if program.components().count() > 1 {
+        return program.is_file().then(|| program.to_path_buf());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(program)).find(|path| path.is_file())
+}
+
+/// Starts the terminal so it outlives sshore and does not receive signals meant for it.
+fn spawn_detached(command: &mut Command) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.stdin(std::process::Stdio::null());
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command.spawn().map_err(|err| format!("could not start {program}: {err}"))?;
+    // Reap it when it exits so it does not linger as a zombie while sshore runs.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
