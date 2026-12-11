@@ -170,6 +170,12 @@ impl HostEditor {
         if alias.contains(|c: char| c.is_whitespace() || "*?!,#\"'\\".contains(c)) {
             return Err("A host name cannot contain spaces or any of * ? ! , # \" ' \\.".into());
         }
+        let other = ConfigFile::parse(&self.edit.other);
+        let starts_block =
+            other.lines().iter().filter_map(|line| line.directive()).find(|(keyword, _)| keyword.eq_ignore_ascii_case("Host") || keyword.eq_ignore_ascii_case("Match"));
+        if let Some((keyword, _)) = starts_block {
+            return Err(format!("{keyword} in Other settings would start another block; edit the file for that."));
+        }
         let renamed = self.existing.as_ref().is_none_or(|(old, _)| old != alias);
         if renamed && let Some(other) = hosts.find(alias) {
             return Err(format!("{alias} is already defined in {}.", display_path(hosts.files()[other.file()].path())));

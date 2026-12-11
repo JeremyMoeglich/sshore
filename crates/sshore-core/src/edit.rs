@@ -378,7 +378,12 @@ pub fn check(file: &ConfigFile) -> Vec<Problem> {
         }
         match lower.as_str() {
             "ignoreunknown" => ignored.push(args.join(",").to_ascii_lowercase()),
-            "port" if !args[0].parse::<u16>().is_ok_and(|port| port > 0) => problem(format!("Port must be a number from 1 to 65535, not \"{}\"", args[0]), true),
+            "port" if args[0].parse::<u64>().is_ok() && !is_port(&args[0]) => problem(format!("Port must be from 1 to 65535, not {}", args[0]), true),
+            // ssh also takes service names from /etc/services ("ssh")
+            "port" if !is_port(&args[0]) => problem(format!("Port \"{}\" works only if it names a service in /etc/services", args[0]), false),
+            "proxyjump" if !is_jump_list(&args[0]) => {
+                problem(format!("\"{}\" is not a jump host list: [user@]host[:port], separated by commas", args[0]), true)
+            }
             "match" => {
                 let mut words = args.iter();
                 if args.is_empty() {
@@ -395,10 +400,113 @@ pub fn check(file: &ConfigFile) -> Vec<Problem> {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(expected) = invalid_value(&lower, &args[0]) {
+                    problem(format!("{keyword} takes {expected}, not \"{}\"", args[0]), true);
+                }
+            }
         }
     }
     problems
+}
+
+fn is_port(text: &str) -> bool {
+    text.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+/// `none`, or comma separated `[ssh://][user@]host[:port]`.
+pub fn is_jump_list(text: &str) -> bool {
+    text.eq_ignore_ascii_case("none")
+        || text.split(',').all(|spec| {
+            let (uri, spec) = match spec.strip_prefix("ssh://") {
+                Some(spec) => (true, spec),
+                None => (false, spec),
+            };
+            let rest = match spec.rsplit_once('@') {
+                Some((user, rest)) if !user.is_empty() => rest,
+                Some(_) => return false,
+                None => spec,
+            };
+            let (host, port) = match rest.strip_prefix('[') {
+                // ssh:// takes no brackets
+                Some(_) if uri => return false,
+                Some(inner) => match inner.split_once(']') {
+                    Some((host, after)) => (host, after.strip_prefix(':')),
+                    None => return false,
+                },
+                None => match rest.rsplit_once(':') {
+                    Some((host, port)) => (host, Some(port)),
+                    None => (rest, None),
+                },
+            };
+            !host.is_empty() && !host.contains(char::is_whitespace) && port.is_none_or(is_port)
+        })
+}
+
+/// yes/no keywords.
+const FLAGS: &[&str] = &[
+    "batchmode", "canonicalizefallbacklocal", "checkhostip", "clearallforwardings", "enableescapecommandline",
+    "enablesshkeysign", "exitonforwardfailure", "forkafterauthentication", "forwardx11", "forwardx11trusted", "gatewayports",
+    "gssapiauthentication", "gssapidelegatecredentials", "hashknownhosts", "hostbasedauthentication", "identitiesonly",
+    "kbdinteractiveauthentication", "challengeresponseauthentication", "nohostauthenticationforlocalhost", "passwordauthentication",
+    "permitlocalcommand", "proxyusefdpass", "stdinnull", "streamlocalbindunlink", "tcpkeepalive", "visualhostkey",
+];
+
+/// Keywords with their own words besides yes/no.
+const CHOICES: &[(&str, &[&str])] = &[
+    ("compression", &["yes", "no"]),
+    ("stricthostkeychecking", &["yes", "no", "true", "false", "ask", "accept-new", "off"]),
+    ("controlmaster", &["yes", "no", "true", "false", "ask", "auto", "autoask"]),
+    ("requesttty", &["yes", "no", "true", "false", "force", "auto"]),
+    ("pubkeyauthentication", &["yes", "no", "true", "false", "unbound", "host-bound"]),
+    ("updatehostkeys", &["yes", "no", "true", "false", "ask"]),
+    ("verifyhostkeydns", &["yes", "no", "true", "false", "ask"]),
+    ("addressfamily", &["any", "inet", "inet6"]),
+    ("tunnel", &["yes", "no", "true", "false", "point-to-point", "ethernet"]),
+    ("canonicalizehostname", &["yes", "no", "true", "false", "always"]),
+    ("sessiontype", &["none", "subsystem", "default"]),
+    ("fingerprinthash", &["md5", "sha256"]),
+    ("loglevel", &["quiet", "fatal", "error", "info", "verbose", "debug", "debug1", "debug2", "debug3"]),
+];
+
+const INTEGERS: &[&str] = &["serveralivecountmax", "connectionattempts", "numberofpasswordprompts", "canonicalizemaxdots"];
+
+/// Times: seconds, or numbers with units s, m, h, d, w (`1h30m`).
+const TIMES: &[&str] = &["serveraliveinterval", "connecttimeout", "forwardx11timeout"];
+
+/// What `key` takes, if `value` is not something ssh accepts for it. ssh checks values even in
+/// blocks that do not apply, so one bad value breaks every connection. Covers the keywords whose
+/// values are simple to check; ssh may still refuse others. Words are not case-sensitive, except
+/// `ControlPersist`'s (as ssh 10.6 has it).
+fn invalid_value(key: &str, value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let flag = matches!(lower.as_str(), "yes" | "no" | "true" | "false");
+    if FLAGS.contains(&key) {
+        return (!flag).then(|| "yes or no".to_string());
+    }
+    if let Some((_, words)) = CHOICES.iter().find(|(choice, _)| *choice == key) {
+        return (!words.contains(&lower.as_str())).then(|| format!("one of {}", words.join(", ")));
+    }
+    if INTEGERS.contains(&key) {
+        return value.parse::<u32>().is_err().then(|| "a number".to_string());
+    }
+    if TIMES.contains(&key) || (key == "controlpersist" && !matches!(value, "yes" | "no" | "true" | "false")) {
+        let none = key == "connecttimeout" && lower == "none";
+        return (!is_time(&lower) && !none).then(|| "a time such as 30, 30s, 5m or 1h30m".to_string());
+    }
+    None
+}
+
+fn is_time(text: &str) -> bool {
+    let mut digits = false;
+    for c in text.chars() {
+        match c {
+            '0'..='9' => digits = true,
+            's' | 'm' | 'h' | 'd' | 'w' if digits => digits = false,
+            _ => return false,
+        }
+    }
+    !text.is_empty() && (digits || text.ends_with(['s', 'm', 'h', 'd', 'w']))
 }
 
 /// A config file as read for editing: its bytes, to tell whether it changed since.
@@ -430,7 +538,10 @@ impl Loaded {
             return Err(format!("{} changed since it was opened here; nothing was written. Reload and edit again.", self.path.display()));
         }
         paths::backup(backups, &path, &self.bytes, "conf", BACKUPS)?;
-        paths::replace(&path, config.to_text().as_bytes(), &self.bytes)
+        // a file written with CRLF (Windows editors) keeps them
+        let text = config.to_text();
+        let text = if self.bytes.windows(2).any(|pair| pair == b"\r\n") { text.replace('\n', "\r\n") } else { text };
+        paths::replace(&path, text.as_bytes(), &self.bytes)
     }
 }
 
@@ -538,19 +649,63 @@ Host *
         assert_eq!(found, [(1, true), (3, false), (6, true), (7, true), (8, true)]);
     }
 
+    /// `check` refuses what ssh refuses, and nothing ssh accepts, tested against ssh itself where
+    /// it is installed. The line sits in a block for another host: ssh checks it all the same.
+    #[test]
+    fn agrees_with_ssh_on_values() {
+        if std::process::Command::new("ssh").arg("-V").output().is_err() {
+            return;
+        }
+        let mut lines: Vec<String> = [
+            "Port 22", "Port 0", "Port 70000", "ProxyJump bastion", "ProxyJump ops@bastion:2222,b", "ProxyJump ssh://u@[fe80::1]:22",
+            "ProxyJump none", "ProxyJump bastion:abc", "ProxyJump user@", "ProxyJump a,,b", "ProxyJump :22", "ServerAliveInterval 30",
+            "ServerAliveInterval 1h30m", "ServerAliveInterval 5x", "ConnectTimeout 10s", "ConnectTimeout abc", "ServerAliveCountMax 3",
+            "ServerAliveCountMax x", "ControlPersist yes", "ControlPersist 10m", "ControlPersist soon", "LogLevel DEBUG3", "LogLevel loud",
+            "AddressFamily inet6", "AddressFamily ipv6", "AddressFamily INET", "StrictHostKeyChecking Yes", "ControlPersist YES",
+            "ServerAliveInterval 5S", "ConnectTimeout none", "ProxyJump ssh://u@host:22", "ProxyJump ssh://[fe80::1]:22", "ProxyJump [fe80::1]",
+            "ProxyJump a@b@c", "ProxyJump host:0", "Port 65535", "Compression true", "Compression NO", "ControlPersist No", "ControlPersist true",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        for key in FLAGS {
+            lines.extend([format!("{key} yes"), format!("{key} False"), format!("{key} maybe")]);
+        }
+        for (key, words) in CHOICES {
+            lines.extend(words.iter().map(|word| format!("{key} {word}")));
+            lines.push(format!("{key} bogus"));
+        }
+        let dir = std::env::temp_dir().join(format!("sshore-values-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config");
+        let mut disagree = Vec::new();
+        for line in &lines {
+            let text = format!("Host other\n  {line}\nHost x\n  User y\n");
+            std::fs::write(&config, &text).unwrap();
+            let refused = !std::process::Command::new("ssh").arg("-F").arg(&config).args(["-G", "x"]).output().unwrap().status.success();
+            let fatal = check(&ConfigFile::parse(&text)).iter().any(|problem| problem.fatal);
+            if refused != fatal {
+                disagree.push(format!("{line}: ssh refuses {refused}, check {fatal}"));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(disagree.is_empty(), "{disagree:#?}");
+    }
+
     #[test]
     fn writes_only_over_what_was_read() {
         let dir = std::env::temp_dir().join(format!("sshore-edit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config");
-        std::fs::write(&path, "Host a\r\n").unwrap();
+        std::fs::write(&path, "Host a\n").unwrap();
         let backups = dir.join("backups");
         let loaded = Loaded::read(&path).unwrap();
         std::fs::write(&path, "Host a\r\nHost b\r\n").unwrap();
         assert!(loaded.write_backing_up_to(&backups, &ConfigFile::parse("Host c\n")).is_err());
         let loaded = Loaded::read(&path).unwrap();
         loaded.write_backing_up_to(&backups, &ConfigFile::parse("Host c\n")).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Host c\n");
+        // keeps CRLF line endings
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Host c\r\n");
         let kept: Vec<_> = std::fs::read_dir(&backups).unwrap().flatten().collect();
         assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"Host a\r\nHost b\r\n");
         std::fs::remove_dir_all(dir).unwrap();
