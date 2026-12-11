@@ -245,7 +245,7 @@ impl StoreDialog {
     fn path_input(&mut self, app: &Sshore, ui: &mut Ui, target: Target, focus: bool) -> bool {
         let faint = theme::palette(ui).faint;
         let (text, hint) = match target {
-            Target::Database => (&mut self.database, "~/team.kdbx"),
+            Target::Database => (&mut self.database, "~/Passwords.kdbx"),
             Target::Keyfile => (&mut self.keyfile, "None"),
         };
         let edit = TextEdit::singleline(text).hint_text(RichText::new(hint).color(faint));
