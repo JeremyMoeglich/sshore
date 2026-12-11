@@ -10,7 +10,7 @@ use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 
 use sshore_core::hosts::{Host, Hosts};
 use sshore_core::settings::Settings;
-use sshore_core::ssh::Auth;
+use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source, Value};
 use sshore_core::store::{self, Decrypted, Index, StoreConfig, StoreKey, StoredEntry, never_save};
 use sshore_core::{askpass, handover, keyring, launch};
 
@@ -47,24 +47,24 @@ enum Selection {
     File(PathBuf),
 }
 
-/// `ssh -G` output for the selected host.
-enum Effective {
-    Loading,
-    Loaded(Loaded),
-    Failed(String),
-}
-
-pub(crate) struct Loaded {
-    values: Vec<(String, String)>,
+/// What ssh will use for the selected host.
+struct Shown {
+    alias: String,
+    effective: Effective,
     /// The user chose never to save this host's password.
     never_save: bool,
 }
 
-impl Loaded {
-    fn value(&self, key: &str) -> Option<&str> {
-        self.values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+impl Shown {
+    fn new(alias: String) -> Self {
+        let effective = effective::evaluate(Destination::host(&alias), &Files::standard());
+        let never_save = never_save::contains(&alias, &effective.user());
+        Self { alias, effective, never_save }
     }
 }
+
+/// Values the Connection card shows; the Settings card shows the others.
+const CONNECTION_KEYS: &[&str] = &["hostname", "user", "port", "proxyjump", "proxycommand", "identityfile"];
 
 /// The linked KeePass database's state. Without a linked database it stays `Locked`.
 pub(crate) enum Lock {
@@ -83,7 +83,6 @@ pub(crate) struct Unlocked {
 /// Results of work done off the UI thread, applied at the next frame.
 pub(crate) enum Done {
     Store { job: u64, config: StoreConfig, key: StoreKey, remembered: bool, opened: Result<Decrypted, String> },
-    Effective { alias: String, loaded: Result<Loaded, String> },
     HandedOver { alias: String, token: Result<handover::Token, String> },
     Dialog(store_dialog::Done),
 }
@@ -133,7 +132,7 @@ pub(crate) struct Sshore {
     /// The store index: which hosts have a saved password while the database is locked.
     index: Option<Vec<StoredEntry>>,
     selected: Option<Selection>,
-    effective: Effective,
+    shown: Option<Shown>,
     search: String,
     /// The last reload by hand: when, in which frame, and what changed.
     reloaded: Option<(Instant, u64, String)>,
@@ -161,7 +160,7 @@ impl Sshore {
             next_keyring_check: Instant::now() + KEYRING_CHECK,
             handovers: Vec::new(),
             selected: None,
-            effective: Effective::Loading,
+            shown: None,
             search: String::new(),
             reloaded: None,
             dialog: None,
@@ -197,15 +196,6 @@ impl Sshore {
                 }
             },
             Done::Store { .. } => {}
-            Done::Effective { alias, loaded } => {
-                // a later selection replaced this lookup otherwise
-                if self.selected == Some(Selection::Host(alias)) {
-                    self.effective = match loaded {
-                        Ok(loaded) => Effective::Loaded(loaded),
-                        Err(err) => Effective::Failed(err),
-                    };
-                }
-            }
             Done::HandedOver { alias, token } => {
                 let token = token.inspect_err(|err| self.error(format!("Saved passwords not passed on: {err}"))).ok();
                 match launch::open_in_terminal(&alias, token.as_ref(), &self.settings) {
@@ -351,14 +341,17 @@ impl Sshore {
 
     fn select_host(&mut self, alias: String) {
         self.selected = Some(Selection::Host(alias.clone()));
-        self.effective = Effective::Loading;
-        self.worker.spawn(move || {
-            let loaded = sshore_core::ssh::effective_config(&alias).map(|values| {
-                let user = values.iter().find(|(key, _)| key == "user").map(|(_, user)| user.as_str()).unwrap_or_default();
-                Loaded { never_save: never_save::contains(&alias, user), values }
-            });
-            Done::Effective { alias, loaded }
-        });
+        self.show(alias);
+    }
+
+    fn show(&mut self, alias: String) {
+        let shown = Shown::new(alias);
+        for err in shown.effective.errors() {
+            if !self.errors.contains(err) {
+                self.errors.push(err.clone());
+            }
+        }
+        self.shown = Some(shown);
     }
 
     /// Arrow keys and Enter. In the search field, Down enters the list and Enter connects when
@@ -443,6 +436,9 @@ impl Sshore {
             _ => format!("Hosts: {}", parts.join(", ")),
         };
         self.reloaded = Some((Instant::now(), self.worker.ctx.cumulative_pass_nr(), note));
+        if let Some(Selection::Host(alias)) = self.selected.clone() {
+            self.show(alias);
+        }
         // otherwise shown only while nothing is selected
         for err in self.hosts.errors() {
             if !self.errors.contains(err) {
@@ -774,20 +770,25 @@ impl Sshore {
 
     fn host(&mut self, alias: &str, ui: &mut Ui) {
         let Some(host) = self.hosts.find(alias) else { return };
-        let file = &self.hosts.files()[host.file()];
-        let description = host.block().description(file.config());
-        let mut defined = vec![("Defined in".to_string(), display_path(file.path()))];
-        for (keyword, args) in host.block().directives(file.config()) {
-            defined.push((keyword.to_string(), args.join(" ")));
-        }
+        let description = host.block().description(self.hosts.files()[host.file()].config());
         if !description.is_empty() {
             ui.add_space(8.0);
             ui.label(RichText::new(description).color(theme::palette(ui).muted));
         }
+        if self.shown.as_ref().is_none_or(|shown| shown.alias != alias) {
+            self.show(alias.to_string());
+        }
+        let Some(shown) = &self.shown else { return };
         theme::section(ui, "Connection");
-        self.effective(alias, ui);
-        theme::section(ui, "Defined");
-        theme::properties(ui, &defined);
+        let mut open = self.connection(shown).show(ui);
+        let settings = settings(&shown.effective);
+        if !settings.items.is_empty() {
+            theme::section(ui, "Settings");
+            open = open.or(settings.show(ui));
+        }
+        if let Some(file) = open {
+            self.edit(&file);
+        }
     }
 
     /// Where the password for `user` on `alias` comes from when ssh asks for one.
@@ -811,45 +812,130 @@ impl Sshore {
         }
     }
 
-    fn effective(&self, alias: &str, ui: &mut Ui) {
-        let loaded = match &self.effective {
-            Effective::Loading => {
-                let muted = theme::palette(ui).muted;
-                theme::card(ui, |ui| {
-                    ui.add_space(9.0);
-                    ui.label(RichText::new("Asking ssh…").color(muted));
-                    ui.add_space(9.0);
-                });
-                return;
+    fn connection(&self, shown: &Shown) -> Rows {
+        let effective = &shown.effective;
+        let mut rows = Rows::default();
+        rows.push_value(effective, "Host name", "hostname", effective.host_name());
+        rows.push_value(effective, "User", "user", effective.user());
+        rows.push_value(effective, "Port", "port", effective.port());
+        match effective.get("proxycommand") {
+            Some(command) => rows.push_value(effective, "Proxy command", "proxycommand", command.text()),
+            None if !effective.jumps().is_empty() || effective.alternatives_for("proxyjump").next().is_some() => {
+                let jumps = effective.jumps();
+                rows.push_value(effective, "Jump hosts", "proxyjump", if jumps.is_empty() { "None".into() } else { jumps.join(" → ") })
             }
-            Effective::Failed(err) => {
-                let danger = theme::palette(ui).danger;
-                theme::card(ui, |ui| {
-                    ui.add_space(9.0);
-                    ui.label(RichText::new(err).color(danger));
-                    ui.add_space(9.0);
-                });
-                return;
-            }
-            Effective::Loaded(loaded) => loaded,
-        };
-        const SHOWN: [(&str, &str); 4] = [("hostname", "Host name"), ("user", "User"), ("port", "Port"), ("proxyjump", "Jump hosts")];
-        let mut items = Vec::new();
-        for (key, label) in SHOWN {
-            let value: Vec<&str> = loaded.values.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect();
-            if !value.is_empty() {
-                items.push((label, value.join("\n")));
-            }
+            None => {}
         }
-        let auth = Auth::of(&loaded.values);
-        items.push(("Authentication", auth.describe().to_string()));
+        let auth = Auth::of(effective);
+        rows.push("Authentication", vec![Line::plain(auth.describe())]);
         if auth != Auth::PasswordOnly && auth != Auth::Other {
-            items.push(("Keys", key_files(&loaded.values)));
+            rows.push("Keys", key_files(effective));
         }
         if auth.uses_password() {
-            items.push(("Password", self.password_status(alias, loaded.value("user").unwrap_or_default(), loaded.never_save)));
+            rows.push("Password", vec![Line::plain(&self.password_status(&shown.alias, &effective.user(), shown.never_save))]);
         }
-        theme::properties(ui, &items);
+        rows
+    }
+}
+
+/// The values not shown in the Connection card, by keyword in the order ssh found them.
+fn settings(effective: &Effective) -> Rows {
+    let mut keys: Vec<(&str, &str)> = Vec::new();
+    let values = effective.values().iter().chain(effective.alternatives().iter().map(|alternative| &alternative.value));
+    for value in values {
+        if !CONNECTION_KEYS.contains(&value.key.as_str()) && !keys.iter().any(|(key, _)| *key == value.key) {
+            keys.push((&value.key, &value.keyword));
+        }
+    }
+    let mut rows = Rows::default();
+    for (key, keyword) in keys {
+        let mut lines: Vec<Line> = effective.all(key).map(|value| Line::from(value.text(), &value.source)).collect();
+        lines.extend(alternatives(effective, key));
+        rows.push(keyword, lines);
+    }
+    rows
+}
+
+/// What conditions (not evaluated) may set `key` to.
+fn alternatives(effective: &Effective, key: &str) -> Vec<Line> {
+    effective
+        .alternatives_for(key)
+        .map(|alternative| Line {
+            text: match effective.expand(&alternative.value) {
+                none if none.eq_ignore_ascii_case("none") => format!("None, if {}", alternative.condition),
+                value => format!("{value}, if {}", alternative.condition),
+            },
+            muted: true,
+            source: Some(alternative.value.source.clone()),
+        })
+        .collect()
+}
+
+/// Rows of a properties card, with the files their values come from.
+#[derive(Default)]
+struct Rows {
+    items: Vec<theme::Property>,
+    files: Vec<Vec<Option<PathBuf>>>,
+}
+
+/// One line of a value and where it comes from.
+struct Line {
+    text: String,
+    muted: bool,
+    source: Option<Source>,
+}
+
+impl Line {
+    fn plain(text: &str) -> Self {
+        Self { text: text.to_string(), muted: false, source: None }
+    }
+
+    fn from(text: String, source: &Source) -> Self {
+        Self { text, muted: false, source: Some(source.clone()) }
+    }
+}
+
+impl Rows {
+    fn push(&mut self, key: &str, lines: Vec<Line>) {
+        let files = lines.iter().map(|line| match &line.source {
+            Some(Source::Line { file, .. }) => Some(file.clone()),
+            _ => None,
+        });
+        self.files.push(files.collect());
+        let lines = lines
+            .into_iter()
+            .map(|line| theme::ValueLine {
+                link: matches!(line.source, Some(Source::Line { .. })),
+                source: line.source.as_ref().map(source_label),
+                text: line.text,
+                muted: line.muted,
+            })
+            .collect();
+        self.items.push(theme::Property { key: key.to_string(), lines });
+    }
+
+    /// `value` with where it comes from (a config line, else ssh's default), and what
+    /// conditions may set it to.
+    fn push_value(&mut self, effective: &Effective, label: &str, key: &str, value: String) {
+        let source = effective.get(key).map_or(Source::Default, |value| value.source.clone());
+        let mut lines = vec![Line::from(value, &source)];
+        lines.extend(alternatives(effective, key));
+        self.push(label, lines);
+    }
+
+    /// Draws the card; returns the file whose source was clicked.
+    fn show(&self, ui: &mut Ui) -> Option<PathBuf> {
+        let (row, line) = theme::property_rows(ui, &self.items)?;
+        self.files[row][line].clone()
+    }
+}
+
+/// `config:12` and `conf.d/work.conf:3` inside `~/.ssh`, else the full path.
+fn source_label(source: &Source) -> String {
+    match source {
+        Source::Line { file, line } => format!("{}:{line}", search_name(file)),
+        Source::Destination => "jump host spec".into(),
+        Source::Default => "default".into(),
     }
 }
 
@@ -899,26 +985,26 @@ fn snapshot(hosts: &Hosts) -> std::collections::BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-/// The configured key files that exist, as ssh lists them (`~/...`); keys in an agent are
-/// offered too unless `IdentitiesOnly` is set.
-fn key_files(values: &[(String, String)]) -> String {
-    let home = sshore_core::paths::home_dir();
-    let files: Vec<&str> = values
+/// The key files ssh would offer that exist, as `~/...`, and whether keys in an agent are offered
+/// too (unless `IdentitiesOnly` is set).
+fn key_files(effective: &Effective) -> Vec<Line> {
+    let configured: Vec<&Value> = effective.all("identityfile").collect();
+    let mut lines: Vec<Line> = effective
+        .identity_files()
         .iter()
-        .filter(|(key, _)| key == "identityfile")
-        .map(|(_, file)| file.as_str())
-        .filter(|file| match (file.strip_prefix("~/"), &home) {
-            (Some(rest), Some(home)) => home.join(rest).is_file(),
-            _ => Path::new(file).is_file(),
-        })
+        .enumerate()
+        .filter(|(_, file)| file.is_file())
+        .map(|(index, file)| Line::from(display_path(file), configured.get(index).map_or(&Source::Default, |value| &value.source)))
         .collect();
-    let agent = !values.iter().any(|(key, value)| key == "identitiesonly" && value == "yes");
-    match (files.is_empty(), agent) {
-        (true, true) => "None found; keys in the agent".into(),
-        (true, false) => "None found".into(),
-        (false, true) => format!("{}\nand keys in the agent", files.join("\n")),
-        (false, false) => files.join("\n"),
+    let agent = !effective.get("identitiesonly").is_some_and(|value| matches!(value.text().as_str(), "yes" | "true"));
+    match (lines.is_empty(), agent) {
+        (true, true) => lines.push(Line::plain("None found; keys in the agent")),
+        (true, false) => lines.push(Line::plain("None found")),
+        (false, true) => lines.push(Line { text: "and keys in the agent".into(), muted: true, source: None }),
+        (false, false) => {}
     }
+    lines.extend(alternatives(effective, "identityfile"));
+    lines
 }
 
 /// The part of a config file's path the search matches: relative to `~/.ssh` when inside it,

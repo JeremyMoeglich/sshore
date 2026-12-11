@@ -1,5 +1,6 @@
 pub mod askpass;
 pub mod config;
+pub mod effective;
 pub mod handover;
 pub mod hosts;
 pub mod keyring;

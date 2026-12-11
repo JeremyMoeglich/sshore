@@ -328,11 +328,41 @@ pub fn section(ui: &mut Ui, title: &str) {
 
 /// Key/value rows, separated by lines, inside a card.
 pub fn properties(ui: &mut Ui, items: &[(impl AsRef<str>, String)]) {
+    let items: Vec<Property> = items.iter().map(|(key, value)| Property::new(key.as_ref(), value.clone())).collect();
+    property_rows(ui, &items);
+}
+
+/// A row of [`property_rows`]: a key and one or more lines of value.
+pub struct Property {
+    pub key: String,
+    pub lines: Vec<ValueLine>,
+}
+
+impl Property {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self { key: key.into(), lines: vec![ValueLine { text: value.into(), muted: false, source: None, link: false }] }
+    }
+}
+
+/// One line of a value, with where it comes from at the right.
+pub struct ValueLine {
+    pub text: String,
+    /// Secondary, e.g. a value that applies only under a condition.
+    pub muted: bool,
+    pub source: Option<String>,
+    /// The source can be clicked (a file to open).
+    pub link: bool,
+}
+
+/// Key/value rows, separated by lines, inside a card. Returns the row and line whose source was
+/// clicked.
+pub fn property_rows(ui: &mut Ui, items: &[Property]) -> Option<(usize, usize)> {
     const KEY_WIDTH: f32 = 140.0;
     let palette = palette(ui);
+    let mut clicked = None;
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (index, (key, value)) in items.iter().enumerate() {
+        for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 let y = ui.cursor().top();
                 ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, palette.border));
@@ -342,13 +372,49 @@ pub fn properties(ui: &mut Ui, items: &[(impl AsRef<str>, String)]) {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 ui.allocate_ui_with_layout(vec2(KEY_WIDTH, 18.0), Layout::left_to_right(Align::Min), |ui| {
                     ui.set_min_width(KEY_WIDTH);
-                    ui.label(RichText::new(key.as_ref()).color(palette.muted));
+                    ui.label(RichText::new(&item.key).color(palette.muted));
                 });
-                ui.vertical(|ui| ui.add(Label::new(RichText::new(value).color(palette.text)).wrap()));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (number, line) in item.lines.iter().enumerate() {
+                        if value_line(ui, line) {
+                            clicked = Some((index, number));
+                        }
+                    }
+                });
             });
             ui.add_space(9.0);
         }
     });
+    clicked
+}
+
+/// Draws `line`; returns whether its source was clicked.
+fn value_line(ui: &mut Ui, line: &ValueLine) -> bool {
+    let palette = palette(ui);
+    let source = line.source.as_ref().map(|source| ui.painter().layout_no_wrap(source.clone(), FontId::proportional(12.0), Color32::PLACEHOLDER));
+    let gap = if source.is_some() { 12.0 } else { 0.0 };
+    let width = (ui.available_width() - source.as_ref().map_or(0.0, |galley| galley.size().x) - gap).max(40.0);
+    let mut clicked = false;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            let color = if line.muted { palette.muted } else { palette.text };
+            ui.add(Label::new(RichText::new(&line.text).color(color)).wrap());
+        });
+        if let Some(galley) = source {
+            // the smaller text sits on the same baseline as the value
+            let size = galley.size() + vec2(0.0, 2.0);
+            let (rect, response) = ui.allocate_exact_size(size, if line.link { Sense::click() } else { Sense::hover() });
+            let color = if line.link && response.hovered() { palette.muted } else { palette.faint };
+            ui.painter().galley(rect.min + vec2(0.0, 2.0), galley, color);
+            if line.link {
+                clicked = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open in the editor").clicked();
+            }
+        }
+    });
+    clicked
 }
 
 /// The frame of dialogs.

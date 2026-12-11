@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Block, ConfigFile, is_concrete_pattern};
-use crate::paths;
+use crate::effective::{self, include_paths};
 
 /// ssh's own limit for nested `Include`s.
 const MAX_INCLUDE_DEPTH: usize = 16;
@@ -49,7 +49,8 @@ impl Host {
 
 /// `~/.ssh/config`, the files it includes, and the concrete host aliases they define.
 ///
-/// The system config is left out: it holds defaults rather than hosts, and `ssh -G` applies it.
+/// The system config is left out here: it holds defaults rather than hosts, which
+/// [`effective`](crate::effective) applies.
 #[derive(Debug, Clone, Default)]
 pub struct Hosts {
     files: Vec<SourceFile>,
@@ -59,8 +60,8 @@ pub struct Hosts {
 
 impl Hosts {
     pub fn load() -> Self {
-        match paths::home_dir() {
-            Some(home) => Self::load_from(&home.join(".ssh").join("config")),
+        match effective::user_config() {
+            Some(config) => Self::load_from(&config),
             None => Self::default(),
         }
     }
@@ -68,7 +69,8 @@ impl Hosts {
     pub fn load_from(path: &Path) -> Self {
         let mut hosts = Self::default();
         if path.exists() {
-            hosts.read_file(path, 0, &mut HashSet::new(), &mut HashSet::new());
+            let base = path.parent().unwrap_or(Path::new(""));
+            hosts.read_file(path, base, 0, &mut HashSet::new(), &mut HashSet::new());
         }
         hosts
     }
@@ -94,6 +96,7 @@ impl Hosts {
     fn read_file(
         &mut self,
         path: &Path,
+        base: &Path,
         depth: usize,
         visited: &mut HashSet<PathBuf>,
         seen_aliases: &mut HashSet<String>,
@@ -131,36 +134,11 @@ impl Hosts {
                 self.errors.push(format!("{}: includes nested too deeply", path.display()));
                 continue;
             }
-            for included in resolve_include(args) {
-                self.read_file(&included, depth + 1, visited, seen_aliases);
+            for included in include_paths(args, base) {
+                self.read_file(&included, base, depth + 1, visited, seen_aliases);
             }
         }
     }
-}
-
-/// Expands an `Include` line's arguments: `~`, paths relative to `~/.ssh`, and globs in sorted
-/// order. Patterns matching nothing are skipped, as ssh does.
-fn resolve_include(args: &[String]) -> Vec<PathBuf> {
-    let base = paths::home_dir().map(|home| home.join(".ssh"));
-    let mut files = Vec::new();
-    for arg in args {
-        let expanded = match arg.strip_prefix("~/") {
-            Some(rest) => match paths::home_dir() {
-                Some(home) => home.join(rest),
-                None => continue,
-            },
-            None => PathBuf::from(arg),
-        };
-        let full = match (&base, expanded.is_absolute()) {
-            (Some(base), false) => base.join(expanded),
-            _ => expanded,
-        };
-        let Ok(matches) = glob::glob(&full.to_string_lossy()) else { continue };
-        let mut matched: Vec<PathBuf> = matches.flatten().filter(|path| path.is_file()).collect();
-        matched.sort();
-        files.extend(matched);
-    }
-    files
 }
 
 #[cfg(test)]

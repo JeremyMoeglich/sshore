@@ -1,79 +1,10 @@
 //! Running OpenSSH itself.
 
 use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::askpass;
 use crate::settings::Settings;
-
-/// The effective configuration for `alias` as ssh computes it (`ssh -G`), as key/value pairs
-/// in ssh's output order. Keys are lowercase.
-pub fn effective_config(alias: &str) -> Result<Vec<(String, String)>, String> {
-    effective_config_with(&[], alias)
-}
-
-/// [`effective_config`] with extra ssh `options` such as `-l user`.
-pub fn effective_config_with(options: &[String], host: &str) -> Result<Vec<(String, String)>, String> {
-    let output = Command::new("ssh")
-        .arg("-G")
-        .args(options)
-        .arg("--")
-        .arg(host)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("could not run ssh: {err}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect())
-}
-
-/// How ssh will authenticate, from its effective configuration. The server decides in the end;
-/// this is what the client is willing to try.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Auth {
-    /// Keys first, then a password if the server offers that (ssh's default).
-    KeyThenPassword,
-    KeyOnly,
-    PasswordOnly,
-    /// Neither keys nor passwords, e.g. only GSSAPI.
-    Other,
-}
-
-impl Auth {
-    pub fn of(values: &[(String, String)]) -> Self {
-        let value = |key: &str| values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        let preferred: Option<Vec<&str>> = value("preferredauthentications").map(|list| list.split(',').collect());
-        let allowed = |method: &str, key: &str| {
-            !matches!(value(key), Some("no" | "false")) && preferred.as_ref().is_none_or(|list| list.contains(&method))
-        };
-        let key = allowed("publickey", "pubkeyauthentication");
-        let password = allowed("password", "passwordauthentication") || allowed("keyboard-interactive", "kbdinteractiveauthentication");
-        match (key, password) {
-            (true, true) => Self::KeyThenPassword,
-            (true, false) => Self::KeyOnly,
-            (false, true) => Self::PasswordOnly,
-            (false, false) => Self::Other,
-        }
-    }
-
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::KeyThenPassword => "Key, then password",
-            Self::KeyOnly => "Key only",
-            Self::PasswordOnly => "Password",
-            Self::Other => "Neither key nor password",
-        }
-    }
-
-    pub fn uses_password(self) -> bool {
-        matches!(self, Self::KeyThenPassword | Self::PasswordOnly)
-    }
-}
 
 /// Runs `ssh <alias>` in this terminal and returns the exit code to exit with.
 ///
@@ -166,27 +97,4 @@ impl TerminalMode {
 
     #[cfg(not(unix))]
     fn restore(&self) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn values(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
-    #[test]
-    fn reads_auth_methods() {
-        let defaults = [("pubkeyauthentication", "true"), ("passwordauthentication", "yes"), ("kbdinteractiveauthentication", "yes")];
-        assert_eq!(Auth::of(&values(&defaults)), Auth::KeyThenPassword);
-        assert_eq!(Auth::of(&values(&[("pubkeyauthentication", "false")])), Auth::PasswordOnly);
-        assert_eq!(
-            Auth::of(&values(&[("passwordauthentication", "no"), ("kbdinteractiveauthentication", "no")])),
-            Auth::KeyOnly
-        );
-        assert_eq!(Auth::of(&values(&[("preferredauthentications", "keyboard-interactive,password")])), Auth::PasswordOnly);
-        assert_eq!(Auth::of(&values(&[("preferredauthentications", "gssapi-with-mic")])), Auth::Other);
-        assert_eq!(Auth::of(&values(&[("pubkeyauthentication", "host-bound")])), Auth::KeyThenPassword);
-    }
 }

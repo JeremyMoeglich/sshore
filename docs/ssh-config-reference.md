@@ -7,7 +7,7 @@ Each keyword has a suggested **sshore treatment**:
 | Tier | Meaning |
 |---|---|
 | **Form** | A field in the host editor. |
-| **Show** | Read-only in host details, taken from `ssh -G`. |
+| **Show** | Read-only in host details, from sshore's own evaluation of the config. |
 | **Raw** | Kept byte-for-byte. Editable only as raw text (an "other directives" area or the external editor). |
 | **Launch** | Affects how sshore starts a session or answers askpass, so sshore has to account for it. |
 | **Sync✗** | Not allowed in content pulled by `#@sync`. The safe default is an allowlist, so this marks the cases that matter most. |
@@ -309,7 +309,7 @@ ssh has no notion of "a host". It only has patterns that match a typed name. Opt
 1. **Only literal patterns** (no `*`, `?` or `!`). Every literal in `Host a b` becomes its own entry, and `Host a b` shows as two entries that share one block. *Recommended.* It matches what a user can actually type.
 2. Wildcard and negated blocks (`Host *.lan`, `Host *`) become **rules**, not entries. Show them in the file or category view (the "selected category options" spot) as "defaults applied to N hosts".
 3. `Match` blocks are always rules. `Match host x` / `Match originalhost x` with a literal could be listed, but that is rare. *Recommend: rules only.*
-4. Duplicates: the same alias defined in several places is one entry that points to every defining block. The first block wins per keyword, so the details pane should use `ssh -G` rather than any one block.
+4. Duplicates: the same alias defined in several places is one entry that points to every defining block. The first block wins per keyword, so the details pane shows the evaluated values rather than any one block.
 5. Case: aliases are case-sensitive. **(verified)** Search can be case-insensitive, but `MyBox` and `mybox` are two different entries.
 
 ### 3.2 Host editor fields (Form tier)
@@ -338,9 +338,9 @@ The auth mode maps to native directives:
 The password itself is resolved through the KDBX by title, as now.
 
 ### 3.3 Details pane
-- Run `ssh -G alias` **asynchronously with a timeout**. `Match exec` executes, and a slow command (VPN check, DNS lookup) would otherwise block or appear to hang.
-- Show `-G`'s values, not the block's text. `-G` values reflect inheritance, includes and defaults. Highlight the ones that differ from defaults (compare against `ssh -F none -G alias`).
-- An unknown keyword or a BOM makes `-G` fail for **every** host. Surface the error with its file and line. ssh prints them in its message.
+- Values come from sshore's own evaluation of the files (`crates/sshore-core/src/effective.rs`), never from `ssh -G`: it would run `Match exec` on every selection, give no provenance, and fail for every host on one bad line. Each value shows the file and line it comes from, or "default".
+- `Match` criteria that depend on the moment of connecting (`exec`, `localnetwork`, `canonical` with `CanonicalizeHostname`, `version`) are never evaluated. Their blocks count as not matching, and what they would set is shown under the value as "If …".
+- Tests compare the evaluation with `ssh -F <file> -G` on sample configs, where ssh is installed.
 
 ### 3.4 Launch and askpass interactions
 | Situation | Effect | Suggestion |
@@ -379,7 +379,7 @@ Reject everything else, specifically:
 - **File format:** LF line endings, **no BOM**, and mode 0600 for new files.
 - **Where new blocks go:** before the first wildcard or `Match` block, so they are not shadowed. Never inside an `Include`d file's conditional region.
 - **Version gate:** check every keyword, value and `Match` criterion sshore writes against the version floor of the clients that will read the file (§5). An unsupported one breaks *all* hosts on that machine, not just the edited one.
-- **Safe writes:** validate with `ssh -F <tmpfile> -G <alias>` before committing a write. That catches unknown keywords and bad values. With an include tree, validate the real root through `ssh -G` after an atomic replace, and roll back on failure.
+- **Safe writes:** validate before committing a write: unknown keywords, a BOM and bad values make ssh refuse the whole file. Write atomically and keep the previous file to roll back to.
 
 ### 3.7 Things ssh_config cannot express
 These need sshore metadata or sshore settings:

@@ -29,14 +29,15 @@ use zeroize::Zeroizing;
 
 use crate::settings::Settings;
 use crate::store::{self, Contents, Index, StoreConfig, StoreKey, StoredEntry, never_save};
-use crate::{handover, keyring, paths, ssh};
+use crate::effective::{self, Destination, Files};
+use crate::{handover, keyring, paths};
 
 /// Set for ssh by `sshore connect`: the connection's state file. Its presence makes sshore act
 /// as askpass.
 pub const SESSION_VAR: &str = "SSHORE_ASKPASS_SESSION";
-/// The connection's hosts, one per line: alias, user and the names ssh may show for it, tab
-/// separated.
-const HOSTS_VAR: &str = "SSHORE_ASKPASS_HOSTS";
+/// The destination `sshore connect` was given; its hosts are worked out from it when ssh asks
+/// for a password.
+const DESTINATION_VAR: &str = "SSHORE_ASKPASS_DESTINATION";
 /// The key to the passwords handed over by the app, kept next to the state file.
 const HANDOVER_KEY_VAR: &str = "SSHORE_ASKPASS_HANDOVER_KEY";
 /// The askpass program the user had set, for questions asked where there is no terminal (a
@@ -47,24 +48,26 @@ const SESSION_PREFIX: &str = "sshore-askpass-";
 const MAX_JUMP_DEPTH: usize = 8;
 
 /// A host ssh authenticates to on the way: the destination or a jump host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Hop {
     alias: String,
-    user: String,
-    /// Names ssh may put into its prompts for this host: `HostName`, `HostKeyAlias`, the alias.
+    /// The user ssh logs in as; more than one when a `Match` condition (not evaluated) may
+    /// change it.
+    users: Vec<String>,
+    /// Names ssh may put into its prompts for this host: `HostName`, `HostKeyAlias`, the alias,
+    /// including those conditions may set.
     names: Vec<String>,
 }
 
 impl Hop {
     fn matches(&self, user: &str, host: &str) -> bool {
-        self.user == user && self.names.iter().any(|name| name.eq_ignore_ascii_case(host))
+        self.users.iter().any(|known| known == user) && self.names.iter().any(|name| name.eq_ignore_ascii_case(host))
     }
 }
 
-/// What the app hands to the connection it starts: the hosts, and the passwords saved for them.
+/// What the app hands to the connection it starts: the passwords saved for its hosts.
 #[derive(Serialize, Deserialize)]
 struct HandedOver {
-    hops: Vec<Hop>,
     saved: Vec<Saved>,
 }
 
@@ -77,19 +80,17 @@ struct Saved {
 }
 
 /// Looks up the saved passwords for a connection to `alias` and its jump hosts in the unlocked
-/// `database` and hands them over; pass the token to `sshore connect --handover`. Runs `ssh -G`
-/// per host, so call it off the UI thread.
+/// `database` and hands them over; pass the token to `sshore connect --handover`.
 pub fn hand_over(alias: &str, database: &Database, config: &StoreConfig) -> Result<handover::Token, String> {
-    let mut hops = Vec::new();
-    resolve(&[], alias, 0, &mut hops);
-    let saved = hops
-        .iter()
-        .filter_map(|hop| {
-            let (title, password) = store::password(database, config, &hop.alias, &hop.user)?;
-            Some(Saved { alias: hop.alias.clone(), user: hop.user.clone(), title, password })
+    let saved = hops(alias)
+        .into_iter()
+        .flat_map(|hop| hop.users.into_iter().map(move |user| (hop.alias.clone(), user)))
+        .filter_map(|(alias, user)| {
+            let (title, password) = store::password(database, config, &alias, &user)?;
+            Some(Saved { alias, user, title, password })
         })
         .collect();
-    let text = Zeroizing::new(toml::to_string(&HandedOver { hops, saved }).map_err(|err| err.to_string())?);
+    let text = Zeroizing::new(toml::to_string(&HandedOver { saved }).map_err(|err| err.to_string())?);
     handover::create(text.as_bytes())
 }
 
@@ -119,35 +120,21 @@ impl Drop for Session {
 
 /// Sets up `command` (ssh to `alias`) to ask sshore for passwords, claiming the passwords the
 /// app handed over with `token`. Keep the returned session until ssh exits.
+///
+/// Reads no config: which hosts the connection goes through is worked out when ssh asks for a
+/// password, so ssh starts at once.
 pub fn prepare(command: &mut Command, alias: &str, token: Option<&str>) -> Option<Session> {
     let exe = std::env::current_exe().ok()?;
     let file = paths::runtime_dir().join(format!("{SESSION_PREFIX}{}", std::process::id()));
     paths::write_private(&file, b"").ok()?;
     let session = Session { file };
-    let handed_over = token.and_then(|token| {
-        let token = handover::Token::parse(token)?;
-        let text = handover::claim(&token, &session.handed_over());
-        let handed_over = text.as_deref().and_then(|text| std::str::from_utf8(text).ok().and_then(|text| toml::from_str::<HandedOver>(text).ok()));
-        if handed_over.is_none() {
+    if let Some(token) = token.and_then(handover::Token::parse) {
+        if handover::claim(&token, &session.handed_over()).is_some() {
+            command.env(HANDOVER_KEY_VAR, token.key().as_str());
+        } else {
             eprintln!("sshore: the passwords from the app were gone (was it closed?); reading KeePass instead.");
         }
-        Some((token.key(), handed_over?))
-    });
-    let hops = match handed_over {
-        Some((key, handed_over)) => {
-            command.env(HANDOVER_KEY_VAR, key.as_str());
-            handed_over.hops
-        }
-        None => {
-            let mut hops = Vec::new();
-            resolve(&[], alias, 0, &mut hops);
-            hops
-        }
-    };
-    let hosts: Vec<String> = hops
-        .iter()
-        .map(|hop| [hop.alias.as_str(), hop.user.as_str()].into_iter().chain(hop.names.iter().map(String::as_str)).collect::<Vec<_>>().join("\t"))
-        .collect();
+    }
     if let Some(own) = std::env::var_os("SSH_ASKPASS") {
         command.env(FALLBACK_VAR, own);
     }
@@ -155,7 +142,7 @@ pub fn prepare(command: &mut Command, alias: &str, token: Option<&str>) -> Optio
         .env("SSH_ASKPASS", exe)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env(SESSION_VAR, &session.file)
-        .env(HOSTS_VAR, hosts.join("\n"));
+        .env(DESTINATION_VAR, alias);
     Some(session)
 }
 
@@ -172,30 +159,37 @@ fn handed_over(session: &std::path::Path) -> Option<Vec<Saved>> {
     std::str::from_utf8(&text).ok().and_then(|text| toml::from_str::<HandedOver>(text).ok()).map(|handed_over| handed_over.saved)
 }
 
-/// Adds `host` (reached with ssh `options`) and, recursively, its jump hosts.
-fn resolve(options: &[String], host: &str, depth: usize, hops: &mut Vec<Hop>) {
-    let Ok(values) = ssh::effective_config_with(options, host) else { return };
-    let value = |key: &str| values.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-    let mut names: Vec<String> = [value("hostname"), value("hostkeyalias")].into_iter().flatten().collect();
-    names.push(host.to_string());
-    let hop = Hop { alias: host.to_string(), user: value("user").unwrap_or_default(), names };
-    if hops.contains(&hop) || hop.alias.contains(['\t', '\n']) || hop.user.contains(['\t', '\n']) {
+/// The hosts a connection to `alias` authenticates to: it and, recursively, its jump hosts.
+fn hops(alias: &str) -> Vec<Hop> {
+    let mut hops = Vec::new();
+    resolve(Destination::host(alias), &Files::standard(), 0, &mut hops);
+    hops
+}
+
+/// Adds `destination` and its jump hosts, including those that conditions may add.
+fn resolve(destination: Destination, files: &Files, depth: usize, hops: &mut Vec<Hop>) {
+    let effective = effective::evaluate(destination, files);
+    let candidates = |key: &str| -> Vec<String> {
+        effective.get(key).into_iter().chain(effective.alternatives_for(key).map(|alternative| &alternative.value)).map(|value| effective.expand(value)).collect()
+    };
+    let mut names = candidates("hostname");
+    names.extend(candidates("hostkeyalias"));
+    names.push(destination.host.to_string());
+    let mut users = vec![effective.user()];
+    users.extend(effective.alternatives_for("user").map(|alternative| effective.expand(&alternative.value)));
+    users.dedup();
+    let hop = Hop { alias: destination.host.to_string(), users, names };
+    if hops.contains(&hop) {
         return;
     }
     hops.push(hop);
     if depth >= MAX_JUMP_DEPTH {
         return;
     }
-    for spec in value("proxyjump").unwrap_or_default().split(',').filter(|spec| !spec.is_empty() && *spec != "none") {
-        let (user, host, port) = parse_jump(spec);
-        let mut options = Vec::new();
-        if let Some(user) = user {
-            options.extend(["-l".to_string(), user.to_string()]);
-        }
-        if let Some(port) = port {
-            options.extend(["-p".to_string(), port.to_string()]);
-        }
-        resolve(&options, host, depth + 1, hops);
+    let jumps = effective.jumps().into_iter().chain(effective.alternatives_for("proxyjump").flat_map(|alternative| effective::jump_specs(&alternative.value.text())));
+    for spec in jumps.collect::<Vec<_>>() {
+        let (user, host, port) = parse_jump(&spec);
+        resolve(Destination { host, user, port }, files, depth + 1, hops);
     }
 }
 
@@ -299,7 +293,7 @@ fn answer(prompt: &str) -> std::io::Result<Option<Zeroizing<String>>> {
 }
 
 fn password(prompt: &str, user: &str, host: &str) -> std::io::Result<Zeroizing<String>> {
-    let hops = hops_from_env();
+    let hops = std::env::var(DESTINATION_VAR).map(|alias| hops(&alias)).unwrap_or_default();
     let settings = Settings::load();
     let matching: Vec<&Hop> = hops.iter().filter(|hop| hop.matches(user, host)).collect();
     // Two hops can share the prompt's user@host (ssh leaves out the port, e.g. a jump host and
@@ -437,17 +431,6 @@ fn opened(config: &StoreConfig, key: StoreKey, database: Database) -> (StoreKey,
     (key, database)
 }
 
-fn hops_from_env() -> Vec<Hop> {
-    std::env::var(HOSTS_VAR)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t').map(str::to_string);
-            Some(Hop { alias: fields.next()?, user: fields.next()?, names: fields.collect() })
-        })
-        .collect()
-}
-
 /// A missing state file means the connection is over (e.g. a lingering ControlMaster): answer
 /// nothing from the database then.
 fn attempted(file: &std::path::Path, attempt: &str) -> bool {
@@ -542,9 +525,32 @@ mod tests {
 
     #[test]
     fn matches_hops_by_user_and_any_name() {
-        let hop = Hop { alias: "nas".into(), user: "admin".into(), names: vec!["10.0.0.5".into(), "nas".into()] };
+        let hop = Hop { alias: "nas".into(), users: vec!["admin".into()], names: vec!["10.0.0.5".into(), "nas".into()] };
         assert!(hop.matches("admin", "10.0.0.5"));
         assert!(hop.matches("admin", "NAS"));
         assert!(!hop.matches("root", "nas"));
+    }
+
+    #[test]
+    fn resolves_jump_hosts_and_conditional_ones() {
+        let dir = std::env::temp_dir().join(format!("sshore-hops-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config");
+        std::fs::write(
+            &config,
+            "Host app\n  HostName 10.0.0.9\n  User deploy\n  ProxyJump ops@bastion:2222\nMatch host bastion !exec on-vpn\n  User fallback\nHost bastion\n  HostName bastion.example.com\n  User admin\n",
+        )
+        .unwrap();
+        let mut hops = Vec::new();
+        resolve(Destination::host("app"), &Files { user: Some(config), system: None }, 0, &mut hops);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            hops,
+            [
+                Hop { alias: "app".into(), users: vec!["deploy".into()], names: vec!["10.0.0.9".into(), "app".into()] },
+                // the spec's user wins; the condition's user is never set because the spec's comes first
+                Hop { alias: "bastion".into(), users: vec!["ops".into()], names: vec!["bastion.example.com".into(), "bastion".into()] },
+            ]
+        );
     }
 }
