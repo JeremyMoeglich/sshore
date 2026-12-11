@@ -1,0 +1,27 @@
+# Vendored crates
+
+## keepass
+
+- Source: https://github.com/sseemayer/keepass-rs, tag `v0.18.7`
+  (commit `65e77b5513b79acba60b4fce3a2d3095e7b776b4`), MIT licensed (`keepass/LICENSE`).
+- Copied: `src/`, `tests/`, `examples/`, `Cargo.toml` (placeholder version set to `0.18.7`), `LICENSE`, `README.md`.
+- Local changes, marked `sshore:` in the code:
+  - `src/key/mod.rs`: `DatabaseKey::key_elements` and `DatabaseKey::from_key_elements`, so the
+    hashed key can be kept (in the kernel keyring) instead of the password.
+  - `src/format/xml_db/meta.rs`, `src/db/types/meta.rs`: keep `MasterKeyChangeForceOnce`, which
+    the crate dropped on save (sshore writes shared databases; KeePass's "change the master key
+    at the next open" must survive that).
+
+## egui_software_backend
+
+- Source: https://github.com/DGriffin91/egui_software_backend, version `0.0.3`
+  (commit `0df1a177abe795b5973d89db2b5901fc2c672dae`), MIT OR Apache-2.0
+  (`egui_software_backend/LICENSE-MIT`, `egui_software_backend/LICENSE-APACHE`).
+- Copied: `src/` (without the `test_render` module), `LICENSE-MIT`, `LICENSE-APACHE`, `README.md`;
+  `Cargo.toml` rewritten (no dev-dependencies, benches or examples).
+- Local changes, marked `sshore:` in the code:
+  - Ported from egui 0.34 to 0.38 (several deltas per texture, `Primitive::Clear` skipped,
+    new viewport fields and commands).
+  - `src/winit.rs`: repaints egui asks for with a delay are drawn when due instead of at once;
+    a focused text field (blinking cursor) used a full CPU core.
+  - `Cargo.toml`: egui-winit's `clipboard` feature, so copy and paste work.
