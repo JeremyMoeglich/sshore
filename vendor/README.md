@@ -30,4 +30,7 @@
     new viewport fields and commands).
   - `src/winit.rs`: repaints egui asks for with a delay are drawn when due instead of at once;
     a focused text field (blinking cursor) used a full CPU core.
+  - `src/winit.rs` also prepares the first frame in parallel with window setup. The app and
+    its factory must be `Send`. The window and clipboard stay on the main thread. On local X11,
+    `x11rb` reads the display DPI so we can prepare a scaled frame before the window opens.
   - `Cargo.toml`: egui-winit's `clipboard` feature, so copy and paste work.

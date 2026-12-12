@@ -50,12 +50,12 @@ impl Display for SoftwareBackendAppError {
                 f.write_str("error calling ")?;
                 f.write_str(function)
             }
-            SoftwareBackendAppError::EventLoop(_) => f.write_str("winit event loop has errored"),
+            SoftwareBackendAppError::EventLoop(error) => write!(f, "could not run the window event loop: {error}"),
             SoftwareBackendAppError::SuppressedEventLoop { .. } => {
                 f.write_str("software renderer and winit event loop have both errored")
             }
-            SoftwareBackendAppError::CreateWindowOs(_) => {
-                f.write_str("os error calling winit::create_window")
+            SoftwareBackendAppError::CreateWindowOs(error) => {
+                write!(f, "could not create the window: {error}")
             }
         }
     }
@@ -210,10 +210,33 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     pub(crate) fn create_surface(
         mut self,
     ) -> Result<RunningEguiAppState<EguiApp, EguiAppFactory>, SoftwareBackendAppError> {
-        let surface = softbuffer::Surface::new(&self.softbuffer_context, self.window.clone())
+        let mut surface = softbuffer::Surface::new(&self.softbuffer_context, self.window.clone())
             .map_err(SoftwareBackendAppError::soft_buffer(
                 "softbuffer::Surface::new",
             ))?;
+
+        // sshore: present before initializing the clipboard or handling events.
+        // Leave the first redraw to handle the actual input and window state.
+        if let Some(frame) = &self.software_backend.opening_frame {
+            let size = self.window.inner_size();
+            if frame.size == (size.width as usize, size.height as usize)
+                && frame.scale == self.window.scale_factor() as f32
+                && let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+            {
+                surface.resize(w, h).map_err(
+                    SoftwareBackendAppError::soft_buffer("softbuffer::Surface::resize"),
+                )?;
+                let mut buffer = surface.buffer_mut().map_err(
+                    SoftwareBackendAppError::soft_buffer("softbuffer::Surface::buffer_mut"),
+                )?;
+                buffer.copy_from_slice(&frame.pixels);
+                buffer.present().map_err(SoftwareBackendAppError::soft_buffer(
+                    "softbuffer::Buffer::present",
+                ))?;
+                self.software_backend.opening_frame = None;
+                self.window.request_redraw();
+            }
+        }
 
         let egui_winit = egui_winit::State::new(
             self.egui_context.clone(),
@@ -254,16 +277,14 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     pub(crate) fn new(
         config: SoftwareBackendAppConfiguration,
         renderer: EguiSoftwareRender,
+        software_backend: SoftwareBackend,
         softbuffer_context: softbuffer::Context<OwnedDisplayHandle>,
         egui_app_factory: EguiAppFactory,
         egui_context: Context,
     ) -> Self {
         Self::Configured(ConfiguredAppState {
             config,
-            software_backend: SoftwareBackend {
-                capture_frame_time: false,
-                last_frame_time: None,
-            },
+            software_backend,
             renderer,
             softbuffer_context,
             egui_context,
@@ -491,7 +512,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     .extend_from_slice(self.input_events.as_slice());
                 self.input_events.clear();
 
-                let full_output = self.egui_context.run_ui(raw_input, |ui| {
+                let mut full_output = self.egui_context.run_ui(raw_input, |ui| {
                     self.egui_app.ui(ui, &mut self.software_backend);
 
                     self.egui_context.viewport(|r| {
@@ -731,12 +752,23 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     height.get() as usize,
                 );
 
-                self.renderer.render(
+                // sshore: size changes before presentation invalidate the prepared
+                // frame. Skip building the tile cache on that first synchronous draw.
+                let render = if self.software_backend.opening_frame.take().is_some() {
+                    EguiSoftwareRender::render_direct
+                } else {
+                    EguiSoftwareRender::render
+                };
+                render(
+                    &mut self.renderer,
                     buffer_ref,
                     &clipped_primitives,
                     &full_output.textures_delta,
                     full_output.pixels_per_point,
                 );
+                // sshore: the renderer borrows the deltas. Acknowledge the
+                // applied changes before egui checks for unhandled updates.
+                full_output.textures_delta.clear();
 
                 buffer
                     .present()
@@ -793,6 +825,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 ///
 /// ```
 pub struct SoftwareBackend {
+    // sshore: real opening frame rendered concurrently with window system setup.
+    opening_frame: Option<OpeningFrame>,
     capture_frame_time: bool,
     last_frame_time: Option<Duration>,
 }
@@ -1124,25 +1158,93 @@ impl Default for SoftwareBackendAppConfiguration {
 
 const ONE_PIXEL: NonZeroU32 = NonZeroU32::new(1).unwrap();
 
-/// Starts the app.
-pub fn run_app_with_software_backend<T: App>(
+// sshore: on local X11 the resource manager can supply the DPI before
+// window creation. Never open an extra connection to a remote display.
+#[cfg(target_os = "linux")]
+fn x11_scale() -> Option<f32> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || !std::env::var("DISPLAY").ok()?.starts_with(':') {
+        return None;
+    }
+    if let Ok(scale) = std::env::var("WINIT_X11_SCALE_FACTOR") {
+        return scale.parse().ok();
+    }
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let resources = x11rb::resource_manager::new_from_resource_manager(&conn).ok()??;
+    Some(resources.get_string("Xft.dpi", "")?.parse::<f32>().ok()? / 96.0)
+}
+
+// sshore: no input or window is needed for the initial layout. If winit
+// already has an explicit X11 scale, use it for the glyphs as well as the
+// buffer. The window's actual dimensions and scale are checked at present.
+struct OpeningFrame {
+    size: (usize, usize),
+    scale: f32,
+    pixels: Vec<u32>,
+}
+
+impl OpeningFrame {
+    fn prepare(
+        size: Vec2,
+        ctx: &Context,
+        app: &mut impl App,
+        backend: &mut SoftwareBackend,
+        renderer: &mut EguiSoftwareRender,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        let scale = x11_scale().filter(|s| (0.5..=4.0).contains(s)).unwrap_or(1.0);
+        #[cfg(not(target_os = "linux"))]
+        let scale = 1.0;
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui, backend));
+        let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let (w, h) = ((size.x * scale).round() as usize, (size.y * scale).round() as usize);
+        let mut pixels = std::vec![0u32; w * h];
+        let mut target = BufferMutRef::new(bytemuck::cast_slice_mut(&mut pixels), w, h);
+        renderer.render_direct(&mut target, &shapes, &output.textures_delta, output.pixels_per_point);
+        output.textures_delta.clear();
+        Self { size: (w, h), scale, pixels }
+    }
+}
+
+pub fn run_app_with_software_backend<T: App + Send>(
     settings: SoftwareBackendAppConfiguration,
-    egui_app_factory: impl FnMut(Context) -> T,
+    mut egui_app_factory: impl FnMut(Context) -> T + Send,
 ) -> Result<(), SoftwareBackendAppError> {
-    let egui_software_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+    let mut egui_software_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
         .with_allow_raster_opt(settings.allow_raster_opt)
         .with_convert_tris_to_rects(settings.convert_tris_to_rects)
         .with_caching(settings.caching);
 
-    let event_loop: EventLoop<UserEvent> = EventLoop::with_user_event()
-        .build()
-        .map_err(|e| SoftwareBackendAppError::EventLoop(Box::new(e)))?;
-
+    // sshore: keep winit and the clipboard on the main thread. The UI itself
+    // needs neither to paint the initial search view. Keep the same app, font
+    // atlas and renderer so the next pass can use incremental texture updates.
+    let size = settings.viewport_builder.inner_size;
+    let (event_loop, (egui_ctx, mut first, software_backend)) = std::thread::scope(|scope| {
+        let prepare = scope.spawn(|| {
+            let ctx = Context::default();
+            let mut app = egui_app_factory(ctx.clone());
+            let mut backend = SoftwareBackend {
+                capture_frame_time: false,
+                last_frame_time: None,
+                opening_frame: None,
+            };
+            backend.opening_frame = size.map(|size| {
+                OpeningFrame::prepare(size, &ctx, &mut app, &mut backend, &mut egui_software_render)
+            });
+            (ctx, Some(app), backend)
+        });
+        let event_loop = EventLoop::<UserEvent>::with_user_event().build();
+        (event_loop, prepare.join().expect("preparing the first frame"))
+    });
+    let event_loop = event_loop.map_err(|e| SoftwareBackendAppError::EventLoop(Box::new(e)))?;
     let softbuffer_context = softbuffer::Context::new(event_loop.owned_display_handle()).map_err(
         SoftwareBackendAppError::soft_buffer("softbuffer::Context::new"),
     )?;
-
-    let egui_ctx = Context::default();
 
     let event_loop_proxy = event_loop.create_proxy();
     egui_ctx.set_request_repaint_callback(move |info| {
@@ -1160,8 +1262,9 @@ pub fn run_app_with_software_backend<T: App>(
     let mut app = WinitAppStateMachine::new(
         settings.clone(),
         egui_software_render,
+        software_backend,
         softbuffer_context,
-        egui_app_factory,
+        move |ctx| first.take().unwrap_or_else(|| egui_app_factory(ctx)),
         egui_ctx,
     );
 

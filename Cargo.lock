@@ -780,6 +780,7 @@ dependencies = [
  "softbuffer",
  "strength_reduce",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

@@ -18,10 +18,14 @@ softbuffer = { version = "0.4", optional = true }
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "wayland", "x11"], optional = true }
 bytemuck = { version = "1.25", optional = true }
 
+# sshore: estimate the local X11 display scale while winit starts up.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["resource_manager"], optional = true }
+
 [features]
 default = ["std", "winit"]
 std = []
 log = ["dep:log"]
 rayon = ["dep:rayon"]
 raster_stats = ["std"]
-winit = ["dep:winit", "softbuffer", "egui-winit", "bytemuck"]
+winit = ["dep:winit", "softbuffer", "egui-winit", "bytemuck", "dep:x11rb"]
