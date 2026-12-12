@@ -25,11 +25,22 @@ pub fn run() {
         .inner_size(Some(vec2(960.0, 600.0)))
         .title(Some("sshore".into()))
         // Wayland: names the app for the compositor, which window activation requires.
-        .app_id(Some("sshore".into()));
+        .app_id(Some("sshore".into()))
+        // X11 and Windows; Wayland compositors take the icon from the desktop entry named after the app id
+        .icon(window_icon());
     if let Err(err) = egui_software_backend::run_app_with_software_backend(config, Sshore::new) {
         eprintln!("sshore: {err}");
         std::process::exit(1);
     }
+}
+
+fn window_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    let png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/app/sshore-128.png")));
+    let mut reader = png.read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut rgba).ok()?;
+    (frame.color_type == png::ColorType::Rgba && frame.bit_depth == png::BitDepth::Eight)
+        .then(|| std::sync::Arc::new(egui::IconData { rgba, width: frame.width, height: frame.height }))
 }
 
 const KEYRING_CHECK: Duration = Duration::from_secs(30);

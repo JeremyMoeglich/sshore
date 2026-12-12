@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=sshore
+Comment=SSH connection manager on top of ssh_config
+Exec=sshore
+Icon=sshore
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=sshore
