@@ -1,0 +1,23 @@
+#compdef sshore
+
+_sshore() {
+    if (( CURRENT == 2 )); then
+        compadd -- connect --wait --completions --help --version
+    elif (( CURRENT == 3 )); then
+        case $words[2] in
+            connect)
+                local -a hosts
+                hosts=("${(@f)$(command sshore --completions --aliases)}")
+                compadd -a hosts
+                ;;
+            --completions) compadd -- bash zsh fish powershell ;;
+        esac
+    fi
+}
+
+# Support both an autoloaded _sshore file and sourcing the generated script.
+if [[ $funcstack[1] == _sshore ]]; then
+    _sshore "$@"
+else
+    compdef _sshore sshore
+fi
