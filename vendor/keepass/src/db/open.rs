@@ -79,6 +79,16 @@ pub enum DatabaseOpenError {
     #[error("Unsupported database version")]
     UnsupportedVersion,
 
+    /// The file no longer uses the KDF settings authenticated by the update key.
+    #[cfg(feature = "save_kdbx4")]
+    #[error("The KDF salt or parameters changed")]
+    KdfChanged,
+
+    /// The update key belongs to a different file or format version.
+    #[cfg(feature = "save_kdbx4")]
+    #[error("The database identity or format version changed")]
+    MismatchedUpdateKey,
+
     /// Errors related to the database key, such as incorrect keys
     #[error(transparent)]
     Key(#[from] crate::key::DatabaseKeyError),

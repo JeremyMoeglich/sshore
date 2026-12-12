@@ -458,7 +458,8 @@ pub struct Icon {
     #[serde(rename = "UUID")]
     pub uuid: UUID,
 
-    #[serde(default, with = "cs_opt_string")]
+    // sshore: unnamed custom icons in 4.0 must not acquire a 4.1 Name element.
+    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]

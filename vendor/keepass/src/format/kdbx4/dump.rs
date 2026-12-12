@@ -19,7 +19,7 @@ use crate::{
     key::DatabaseKey,
 };
 
-use super::HEADER_PUBLIC_CUSTOM_DATA;
+use super::{parse::Transformed, HEADER_PUBLIC_CUSTOM_DATA};
 
 /// Dump a KeePass database using the key elements
 pub fn dump_kdbx4(
@@ -27,10 +27,27 @@ pub fn dump_kdbx4(
     db_key: &DatabaseKey,
     writer: &mut dyn Write,
 ) -> Result<(), DatabaseSaveError> {
-    if db.config.version != crate::CURRENT_TARGET_DATABASE_VERSION {
-        return Err(DatabaseSaveError::UnsupportedVersion(db.config.version.clone()));
-    }
+    // sshore: the header below uses the original version, including 4.0.
+    db.check_save()?;
 
+    let (kdf, kdf_seed) = db.config.kdf_config.get_kdf_and_seed()?;
+
+    #[cfg(feature = "challenge_response")]
+    let db_key = db_key.clone().perform_challenge(&kdf_seed)?;
+
+    let elements = zeroize::Zeroizing::new(db_key.get_key_elements()?);
+    let elements: Vec<_> = elements.iter().map(Vec::as_slice).collect();
+    let composite = crypt::calculate_sha256(&elements);
+    let value = zeroize::Zeroizing::new(kdf.transform_key(&composite)?.into());
+    dump_with_key(db, &Transformed { salt: kdf_seed, value }, writer)
+}
+
+// sshore: both save paths generate fresh encryption and authentication keys here.
+pub(super) fn dump_with_key(
+    db: &Database,
+    derived: &Transformed,
+    writer: &mut dyn Write,
+) -> Result<(), DatabaseSaveError> {
     // generate encryption keys and seeds on the fly when saving
     let mut master_seed = vec![0; HEADER_MASTER_SEED_SIZE];
     getrandom::fill(&mut master_seed)?;
@@ -40,11 +57,6 @@ pub fn dump_kdbx4(
 
     let mut inner_random_stream_key = vec![0; db.config.inner_cipher_config.get_key_size()];
     getrandom::fill(&mut inner_random_stream_key)?;
-
-    let (kdf, kdf_seed) = db.config.kdf_config.get_kdf_and_seed()?;
-
-    #[cfg(feature = "challenge_response")]
-    let db_key = db_key.clone().perform_challenge(&kdf_seed)?;
 
     // dump the outer header - need to buffer so that SHA256 can be computed
     let mut header_data = Vec::new();
@@ -57,7 +69,7 @@ pub fn dump_kdbx4(
         master_seed: master_seed.clone(),
         outer_iv: outer_iv.clone(),
         kdf_config: db.config.kdf_config.clone(),
-        kdf_seed,
+        kdf_seed: derived.salt.clone(),
         public_custom_data: db.config.public_custom_data.clone(),
     }
     .dump(&mut header_data)?;
@@ -68,15 +80,11 @@ pub fn dump_kdbx4(
     writer.write_all(&header_data)?;
     writer.write_all(&header_sha256)?;
 
-    // derive master key from composite key, transform_seed, transform_rounds and master_seed
-    let key_elements = db_key.get_key_elements()?;
-    let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-    let composite_key = crypt::calculate_sha256(&key_elements);
-    let transformed_key = kdf.transform_key(&composite_key)?;
-    let master_key = crypt::calculate_sha256(&[&master_seed, &transformed_key]);
+    let transformed_key = &derived.value[..];
+    let master_key = crypt::calculate_sha256(&[&master_seed, transformed_key]);
 
     // verify credentials
-    let hmac_key = crypt::calculate_sha512(&[&master_seed, &transformed_key, &hmac_block_stream::HMAC_KEY_END]);
+    let hmac_key = crypt::calculate_sha512(&[&master_seed, transformed_key, &hmac_block_stream::HMAC_KEY_END]);
     let header_hmac_key = hmac_block_stream::get_hmac_block_key(u64::MAX, &hmac_key);
 
     #[allow(clippy::expect_used)] // HMAC key is always correctly sized, so this can't fail

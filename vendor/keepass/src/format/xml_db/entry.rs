@@ -228,7 +228,8 @@ impl Entry {
             auto_type: db.autotype.as_ref().map(|at| at.clone().into()),
             history,
             custom_data,
-            quality_check: Some(db.quality_check),
+            // sshore: true is the default. The XML element was introduced in 4.1.
+            quality_check: (!db.quality_check).then_some(false),
             previous_parent_group: db.previous_parent_group.map(|g| UUID(g.uuid())),
         })
     }

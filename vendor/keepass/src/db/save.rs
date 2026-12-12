@@ -2,6 +2,13 @@ use thiserror::Error;
 
 use crate::{config::DatabaseVersion, db::Database, DatabaseKey, CURRENT_TARGET_DATABASE_VERSION};
 
+impl DatabaseVersion {
+    /// sshore: check the file header before offering to save in the terminal.
+    pub fn supports_save(&self) -> bool {
+        matches!(self, Self::KDB4(0 | 1))
+    }
+}
+
 impl Database {
     /// Upgrades the database to the current format version supported for saving.
     pub fn upgrade(&mut self) -> Result<(), DatabaseUpgradeError> {
@@ -25,6 +32,39 @@ impl Database {
         })
     }
 
+    // sshore: never change the version of a shared database or silently discard metadata.
+    /// Check whether this database is representable in its current format.
+    pub fn check_save(&self) -> Result<(), DatabaseSaveError> {
+        if !self.config.version.supports_save() {
+            return Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone()));
+        }
+        if self.config.version == DatabaseVersion::KDB4(1) {
+            return Ok(());
+        }
+
+        fn dated(item: &crate::db::CustomDataItem) -> bool {
+            item.last_modification_time.is_some()
+        }
+
+        fn needs_41(entry: &crate::db::Entry) -> bool {
+            !entry.quality_check
+                || entry.previous_parent_group.is_some()
+                || entry.custom_data.values().any(dated)
+                || entry.history.as_ref().is_some_and(|h| h.entries.iter().any(needs_41))
+        }
+
+        if self.meta.custom_data.values().any(dated)
+            || self.custom_icons.values().any(|icon| icon.name.is_some() || icon.last_modification_time.is_some())
+            || self.groups.values().any(|g| {
+                !g.tags.is_empty() || g.previous_parent_group.is_some() || g.custom_data.values().any(dated)
+            })
+            || self.entries.values().any(needs_41)
+        {
+            return Err(DatabaseSaveError::RequiresKdbx41);
+        }
+        Ok(())
+    }
+
     /// Saves the database to the given destination, using the provided key for encryption.
     pub fn save(
         &self,
@@ -33,12 +73,7 @@ impl Database {
     ) -> Result<(), DatabaseSaveError> {
         use crate::format::kdbx4::dump_kdbx4;
 
-        match self.config.version {
-            DatabaseVersion::KDB(_) => Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone())),
-            DatabaseVersion::KDB2(_) => Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone())),
-            DatabaseVersion::KDB3(_) => Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone())),
-            DatabaseVersion::KDB4(_) => dump_kdbx4(self, &key, destination),
-        }
+        dump_kdbx4(self, &key, destination)
     }
 }
 
@@ -78,10 +113,16 @@ pub enum DatabaseSaveError {
     Random(#[from] getrandom::Error),
 
     /// Attempted to save a database with an unsupported version.
-    #[error(
-        "Saving database version {0} is not supported; call Database::upgrade before saving it as {CURRENT_TARGET_DATABASE_VERSION}"
-    )]
+    #[error("This file uses {0}. Saving requires KDBX 4.0 or 4.1.")]
     UnsupportedVersion(DatabaseVersion),
+
+    /// A 4.0 file cannot encode the supplied metadata without a format change.
+    #[error("This KDBX 4.0 file contains metadata that requires KDBX 4.1.")]
+    RequiresKdbx41,
+
+    /// The file identity or key derivation settings changed since unlock.
+    #[error("The KeePass database or its KDF settings changed. Reopen it before saving.")]
+    MismatchedUpdateKey,
 }
 
 #[cfg(test)]
@@ -89,18 +130,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unsupported_version_error_suggests_kdbx41_upgrade() {
+    fn rejects_other_versions_before_writing() {
+        let mut db = Database::new();
+        for version in [DatabaseVersion::KDB3(1), DatabaseVersion::KDB4(2)] {
+            db.config.version = version;
+            let mut output = Vec::new();
+            let result = db.save(&mut output, DatabaseKey::new().with_password("test"));
+            assert!(matches!(result, Err(DatabaseSaveError::UnsupportedVersion(_))));
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn kdbx40_preserves_version_and_refuses_newer_metadata() {
         let mut db = Database::new();
         db.config.version = DatabaseVersion::KDB4(0);
+        let key = DatabaseKey::new().with_password("test");
+        let mut output = Vec::new();
+        db.save(&mut output, key.clone()).unwrap();
+        assert_eq!(Database::get_version(&mut output.as_slice()).unwrap(), db.config.version);
 
-        let error = db
-            .save(&mut Vec::new(), DatabaseKey::new().with_password("test"))
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Saving database version KDBX4.0 is not supported; call Database::upgrade before saving it as KDBX4.1"
-        );
+        db.root_mut().tags.push("requires 4.1".into());
+        output.clear();
+        assert!(matches!(db.save(&mut output, key), Err(DatabaseSaveError::RequiresKdbx41)));
+        assert!(output.is_empty());
     }
 
     #[test]

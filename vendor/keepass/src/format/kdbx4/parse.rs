@@ -25,16 +25,36 @@ use crate::{
 
 use super::KDBX4InnerHeader;
 
+// sshore: only the opt-in update API retains this after authentication.
+pub(super) struct Transformed {
+    #[cfg(feature = "save_kdbx4")]
+    pub(super) salt: Vec<u8>,
+    pub(super) value: zeroize::Zeroizing<[u8; 32]>,
+}
+
+pub(super) enum KeySource<'a> {
+    Derive(&'a DatabaseKey),
+    #[cfg(feature = "save_kdbx4")]
+    Cached(&'a KdfConfig, &'a Transformed),
+}
+
 /// Open, decrypt and parse a KeePass database from a source and key elements
 pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, header_attachments, mut inner_decryptor, xml) = decrypt_kdbx4(data, db_key)?;
+    parse_with_key(data, KeySource::Derive(db_key)).map(|(db, _)| db)
+}
+
+pub(super) fn parse_with_key(
+    data: &[u8],
+    source: KeySource<'_>,
+) -> Result<(Database, Transformed), DatabaseOpenError> {
+    let (config, header_attachments, mut inner_decryptor, xml, derived) = decrypt(data, source)?;
 
     let mut db = crate::format::xml_db::parse_xml(&xml, &header_attachments, &mut *inner_decryptor)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
 
     db.config = config;
 
-    Ok(db)
+    Ok((db, derived))
 }
 
 /// Open and decrypt a KeePass KDBX4 database from a source and key elements
@@ -43,6 +63,15 @@ pub(crate) fn decrypt_kdbx4(
     data: &[u8],
     db_key: &DatabaseKey,
 ) -> Result<(DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
+    let (config, attachments, cipher, xml, _) = decrypt(data, KeySource::Derive(db_key))?;
+    Ok((config, attachments, cipher, xml))
+}
+
+#[allow(clippy::type_complexity)]
+fn decrypt(
+    data: &[u8],
+    source: KeySource<'_>,
+) -> Result<(DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Vec<u8>, Transformed), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
 
     // parse header
@@ -76,23 +105,37 @@ pub(crate) fn decrypt_kdbx4(
         )));
     }
 
-    #[cfg(feature = "challenge_response")]
-    let db_key = db_key.clone().perform_challenge(&outer_header.kdf_seed)?;
-
-    // derive master key from composite key, transform_seed, transform_rounds and master_seed
-    let key_elements = db_key.get_key_elements()?;
-    let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-    let composite_key = crypt::calculate_sha256(&key_elements);
-    let transformed_key = outer_header
-        .kdf_config
-        .get_kdf_seeded(&outer_header.kdf_seed)
-        .transform_key(&composite_key)?;
-    let master_key = crypt::calculate_sha256(&[outer_header.master_seed.as_ref(), &transformed_key]);
+    let salt = outer_header.kdf_seed;
+    let value = match source {
+        KeySource::Derive(db_key) => {
+            #[cfg(feature = "challenge_response")]
+            let db_key = db_key.clone().perform_challenge(&salt)?;
+            let elements = zeroize::Zeroizing::new(db_key.get_key_elements()?);
+            let elements: Vec<_> = elements.iter().map(Vec::as_slice).collect();
+            let composite = crypt::calculate_sha256(&elements);
+            let transformed = outer_header.kdf_config.get_kdf_seeded(&salt).transform_key(&composite)?;
+            zeroize::Zeroizing::new(transformed.into())
+        }
+        #[cfg(feature = "save_kdbx4")]
+        KeySource::Cached(config, derived) => {
+            if config != &outer_header.kdf_config || derived.salt != salt {
+                return Err(DatabaseOpenError::KdfChanged);
+            }
+            derived.value.clone()
+        }
+    };
+    let derived = Transformed {
+        #[cfg(feature = "save_kdbx4")]
+        salt,
+        value,
+    };
+    let transformed_key = &derived.value[..];
+    let master_key = crypt::calculate_sha256(&[outer_header.master_seed.as_ref(), transformed_key]);
 
     // verify credentials
     let hmac_key = crypt::calculate_sha512(&[
         &outer_header.master_seed,
-        &transformed_key,
+        transformed_key,
         &hmac_block_stream::HMAC_KEY_END,
     ]);
     let header_hmac_key = hmac_block_stream::get_hmac_block_key(u64::MAX, &hmac_key);
@@ -144,7 +187,7 @@ pub(crate) fn decrypt_kdbx4(
         public_custom_data: outer_header.public_custom_data,
     };
 
-    Ok((config, header_attachments, inner_decryptor, xml.to_vec()))
+    Ok((config, header_attachments, inner_decryptor, xml.to_vec(), derived))
 }
 
 fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4OuterHeaderError> {
@@ -407,4 +450,73 @@ pub enum Kdbx4OpenError {
     /// Errors related to the HMAC-verified block stream of the KDBX4 file
     #[error(transparent)]
     BlockStream(#[from] hmac_block_stream::BlockStreamError),
+}
+
+#[cfg(all(test, feature = "save_kdbx4"))]
+#[allow(clippy::unwrap_used)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn in_place_edits_retain_only_the_kdf_and_open_with_the_original_credentials() {
+        for kdf in [
+            KdfConfig::Aes { rounds: 10 },
+            KdfConfig::Argon2id {
+                iterations: 2,
+                memory: 65536,
+                parallelism: 1,
+                version: argon2::Version::Version13,
+            },
+        ] {
+            let key = DatabaseKey::new()
+                .with_password("test")
+                .with_keyfile(&mut "test key file".as_bytes())
+                .unwrap();
+            let mut original = Database::new();
+            original.config.kdf_config = kdf;
+            let mut bytes = Vec::new();
+            original.save(&mut bytes, key.clone()).unwrap();
+            let (mut db, update) = Database::parse_for_update(&bytes, key.clone()).unwrap();
+            let update = update.unwrap();
+            let (mut previous, _) = parse_outer_header(&bytes).unwrap();
+
+            for count in 1..=2 {
+                db.root_mut().add_entry();
+                bytes.clear();
+                update.save(&db, &mut bytes).unwrap();
+                let (header, end) = parse_outer_header(&bytes).unwrap();
+                assert_eq!(header.kdf_seed, previous.kdf_seed);
+                assert_eq!(header.kdf_config, previous.kdf_config);
+                assert_ne!(header.master_seed, previous.master_seed);
+                assert_ne!(header.outer_iv, previous.outer_iv);
+                previous = header;
+                assert_eq!(update.verify(&bytes).unwrap().num_entries(), count);
+                assert_eq!(Database::parse(&bytes, key.clone()).unwrap().num_entries(), count);
+                assert!(Database::parse(&bytes, DatabaseKey::new().with_password("test")).is_err());
+                // Both the header MAC and the authenticated payload must still be checked.
+                for offset in [end + 32, end + 64] {
+                    let byte = bytes.get_mut(offset).unwrap();
+                    *byte ^= 1;
+                    assert!(update.verify(&bytes).is_err());
+                    *bytes.get_mut(offset).unwrap() ^= 1;
+                }
+            }
+
+            bytes.clear();
+            db.save(&mut bytes, key.clone()).unwrap();
+            assert_ne!(parse_outer_header(&bytes).unwrap().0.kdf_seed, previous.kdf_seed);
+            assert!(matches!(update.verify(&bytes), Err(DatabaseOpenError::KdfChanged)));
+
+            let other = Database::with_config(db.config.clone());
+            bytes.clear();
+            assert!(update.save(&other, &mut bytes).is_err());
+            let version = db.config.version.clone();
+            db.config.version = DatabaseVersion::KDB4(0);
+            assert!(update.save(&db, &mut bytes).is_err());
+            db.config.version = version;
+            db.config.kdf_config = KdfConfig::Aes { rounds: 11 };
+            assert!(update.save(&db, &mut bytes).is_err());
+            assert!(bytes.is_empty());
+        }
+    }
 }

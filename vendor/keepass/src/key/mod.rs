@@ -142,6 +142,15 @@ pub struct DatabaseKey {
 }
 
 impl DatabaseKey {
+    // sshore: a hardware response is bound to the current KDF salt.
+    #[cfg(feature = "save_kdbx4")]
+    pub(crate) fn uses_challenge_response(&self) -> bool {
+        #[cfg(feature = "challenge_response")]
+        return self.challenge_response_key.is_some() || self.challenge_response_result.is_some();
+        #[cfg(not(feature = "challenge_response"))]
+        false
+    }
+
     /// Modify the database key to include a password
     pub fn with_password(mut self, password: &str) -> Self {
         self.password = Some(password.to_string());

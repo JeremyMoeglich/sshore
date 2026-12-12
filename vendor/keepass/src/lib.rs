@@ -12,6 +12,8 @@ mod key;
 
 pub use self::db::Database;
 pub use self::format::DatabaseVersion;
+#[cfg(feature = "save_kdbx4")]
+pub use self::format::kdbx4::update::UpdateKey;
 
 /// Current database format version supported for saving.
 pub const CURRENT_TARGET_DATABASE_VERSION: DatabaseVersion =

@@ -6,6 +6,12 @@
   (commit `65e77b5513b79acba60b4fce3a2d3095e7b776b4`), MIT licensed (`keepass/LICENSE`).
 - Copied: `src/`, `tests/`, `examples/`, `Cargo.toml` (placeholder version set to `0.18.7`), `LICENSE`, `README.md`.
 - Local changes, marked `sshore:` in the code:
+  - `src/db/save.rs`, `src/format/kdbx4/dump.rs`, `src/format/xml_db/{entry,meta}.rs` preserve
+    KDBX 4.0 and 4.1 on save. The writer omits default quality checks and absent icon names
+    and rejects 4.1-only metadata in a 4.0 file before writing any bytes.
+  - `Database::parse_for_update` and `UpdateKey` in `src/format/kdbx4/` let sshore reuse the
+    authenticated KDF result for edits to one unlocked file. Ordinary saves rotate the salt.
+    See [the decision and its security tradeoffs](../docs/kdbx-writes.md).
   - `src/key/mod.rs`: `DatabaseKey::key_elements` and `DatabaseKey::from_key_elements`, so the
     hashed key can be kept (in the kernel keyring) instead of the password.
   - `src/format/xml_db/meta.rs`, `src/db/types/meta.rs`: keep `MasterKeyChangeForceOnce`, which

@@ -1,6 +1,8 @@
 #[cfg(feature = "save_kdbx4")]
 mod dump;
 mod parse;
+#[cfg(feature = "save_kdbx4")]
+pub(crate) mod update;
 
 use crate::{
     config::{CompressionConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
@@ -103,6 +105,9 @@ mod kdbx4_tests {
         let decrypted_db = parse_kdbx4(&encrypted_db, &db_key).unwrap();
 
         assert_eq!(decrypted_db.num_entries(), 3);
+        // sshore: never retain the transform seed when it is also a token challenge.
+        let (_, update) = Database::parse_for_update(&encrypted_db, db_key).unwrap();
+        assert!(update.is_none());
     }
 
     fn test_with_config(config: DatabaseConfig) {
