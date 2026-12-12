@@ -226,10 +226,15 @@ impl HostEdit {
 
 /// `header` naming `patterns` instead, keeping its keyword, indentation and trailing comment.
 fn header_with(header: &Line, patterns: &[&str]) -> Line {
-    let (keyword, _) = header.directive().expect("a block header is a directive");
-    let patterns: Vec<String> = patterns.iter().map(|pattern| quote(pattern)).collect();
-    let comment = header.comment().map(|comment| format!(" {comment}")).unwrap_or_default();
-    Line::parse(&format!("{}{keyword} {}{comment}", indentation(header.text()), patterns.join(" ")))
+    with_args(header, patterns)
+}
+
+/// The directive `line` with `args` instead, keeping its keyword, indentation and trailing comment.
+fn with_args(line: &Line, args: &[impl AsRef<str>]) -> Line {
+    let (keyword, _) = line.directive().expect("a directive");
+    let args: Vec<String> = args.iter().map(|arg| quote(arg.as_ref())).collect();
+    let comment = line.comment().map(|comment| format!(" {comment}")).unwrap_or_default();
+    Line::parse(&format!("{}{keyword} {}{comment}", indentation(line.text()), args.join(" ")))
 }
 
 fn is_header(line: &Line) -> bool {
@@ -357,6 +362,142 @@ pub fn remove_host(file: &ConfigFile, block: &Block, alias: &str) -> ConfigFile 
         return ConfigFile::from_lines(lines);
     }
     remove_range(lines, host_range(file, block))
+}
+
+/// A line outside a host's own block that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mention {
+    /// Counted from 0.
+    pub line: usize,
+    pub keyword: String,
+    /// The line names the host exactly, and renaming it rewrites the name. Otherwise a pattern on
+    /// the line matches one of the old and new names and not the other, or a `ProxyCommand` names
+    /// the host: a shell command, left as it is.
+    pub rewritten: bool,
+}
+
+/// The lines of `file` outside `own` (the host's block) that renaming host `old` to `new` touches:
+/// those naming `old` exactly in a jump host list, a `Host` line, a `Match originalhost` list or,
+/// with `by_host` (the host has no HostName, so `Match host` compares its alias), a `Match host`
+/// list; those whose patterns match one name and not the other; and `ProxyCommand`s naming it.
+/// With `new == old`, the lines naming the host.
+pub fn mentions(file: &ConfigFile, own: Range<usize>, old: &str, new: &str, by_host: bool) -> Vec<Mention> {
+    let lines = file.lines().iter().enumerate().filter(|(index, _)| !own.contains(index));
+    lines
+        .filter_map(|(index, line)| {
+            let (renamed, pattern) = rename_line(line, old, new, by_host);
+            let keyword = line.directive()?.0.to_string();
+            (renamed.is_some() || pattern).then_some(Mention { line: index, keyword, rewritten: renamed.is_some() })
+        })
+        .collect()
+}
+
+/// `file` with host `old` renamed to `new` in the lines [`mentions`] finds naming it exactly.
+pub fn rename_mentions(file: &ConfigFile, own: Range<usize>, old: &str, new: &str, by_host: bool) -> ConfigFile {
+    let lines = file.lines().iter().enumerate();
+    let lines = lines.map(|(index, line)| match own.contains(&index) {
+        true => line.clone(),
+        false => rename_line(line, old, new, by_host).0.unwrap_or_else(|| line.clone()),
+    });
+    ConfigFile::from_lines(lines.collect())
+}
+
+/// `line` with `old` renamed to `new` where it names it exactly, and whether it names the host
+/// in a way left alone: a pattern matching one name and not the other, or a `ProxyCommand`.
+fn rename_line(line: &Line, old: &str, new: &str, by_host: bool) -> (Option<Line>, bool) {
+    let Some((keyword, args)) = line.directive() else { return (None, false) };
+    let mut args = args.to_vec();
+    let mut renamed = false;
+    let mut pattern = false;
+    match keyword.to_ascii_lowercase().as_str() {
+        "proxyjump" => {
+            for arg in &mut args {
+                let specs: Vec<String> = arg.split(',').map(|spec| {
+                    let host = jump_host(spec);
+                    match spec[host.clone()] == *old {
+                        true => {
+                            renamed = true;
+                            format!("{}{new}{}", &spec[..host.start], &spec[host.end..])
+                        }
+                        false => spec.to_string(),
+                    }
+                }).collect();
+                *arg = specs.join(",");
+            }
+        }
+        "proxycommand" => pattern = args.iter().any(|arg| arg.rsplit_once('@').map_or(arg.as_str(), |(_, host)| host) == old),
+        "host" => {
+            let before = host_matches(old, &args);
+            for arg in &mut args {
+                if arg.strip_prefix('!').unwrap_or(arg) == old {
+                    renamed = true;
+                    *arg = if arg.starts_with('!') { format!("!{new}") } else { new.to_string() };
+                }
+            }
+            pattern = !renamed && before != host_matches(new, &args);
+        }
+        "match" => {
+            let mut index = 0;
+            while index < args.len() {
+                let word = args[index].clone();
+                let criterion = word.trim_start_matches('!');
+                let (name, inline) = match criterion.split_once('=') {
+                    Some((name, list)) => (name.to_ascii_lowercase(), Some(list)),
+                    None => (criterion.to_ascii_lowercase(), None),
+                };
+                index += 1;
+                if matches!(name.as_str(), "all" | "canonical" | "final") {
+                    continue;
+                }
+                let list = match inline {
+                    Some(list) => list.to_string(),
+                    None if index < args.len() => {
+                        index += 1;
+                        args[index - 1].clone()
+                    }
+                    None => break,
+                };
+                if !(name == "originalhost" || name == "host" && by_host) {
+                    continue;
+                }
+                // Match compares host names lowercased
+                let items: Vec<String> = list.split(',').map(|item| {
+                    let negated = item.starts_with('!');
+                    match item.trim_start_matches('!').eq_ignore_ascii_case(old) {
+                        true => {
+                            renamed = true;
+                            format!("{}{new}", if negated { "!" } else { "" })
+                        }
+                        false => item.to_string(),
+                    }
+                }).collect();
+                let lower = |list: &[String]| list.iter().map(|item| item.to_lowercase()).collect::<Vec<_>>();
+                let before: Vec<String> = list.split(',').map(str::to_string).collect();
+                pattern |= host_matches(&old.to_lowercase(), &lower(&before)) != host_matches(&new.to_lowercase(), &lower(&items));
+                let items = items.join(",");
+                match inline {
+                    Some(_) => args[index - 1] = format!("{}={items}", word.split_once('=').map_or(word.as_str(), |(name, _)| name)),
+                    None => args[index - 1] = items,
+                }
+            }
+            pattern &= !renamed;
+        }
+        _ => {}
+    }
+    (renamed.then(|| with_args(line, &args)), pattern)
+}
+
+/// Where the host is in a `ProxyJump` spec: `[ssh://][user@]host[:port]`, `host` maybe in brackets.
+fn jump_host(spec: &str) -> Range<usize> {
+    let scheme = if spec.starts_with("ssh://") { 6 } else { 0 };
+    let start = spec[scheme..].rfind('@').map_or(scheme, |at| scheme + at + 1);
+    let rest = &spec[start..];
+    if rest.starts_with('[')
+        && let Some(close) = rest.find(']')
+    {
+        return start + 1..start + close;
+    }
+    start..rest.rfind(':').map_or(spec.len(), |colon| start + colon)
 }
 
 /// `file` without `block`: its description, header and lines.
@@ -833,6 +974,28 @@ Host *
 
     fn block(file: &ConfigFile, alias: &str) -> Block {
         file.blocks().into_iter().find(|block| block.host_patterns(file).is_some_and(|patterns| patterns.iter().any(|p| p == alias))).unwrap()
+    }
+
+    #[test]
+    fn renames_mentions() {
+        let file = ConfigFile::parse(
+            "Host bastion\n  HostName b.example.com\nHost web1 web2\n  ProxyJump bastion # via\nHost db\n  ProxyJump admin@bastion:2222,web1\n\
+             Host bast* !bastion-old\n  User ops\nMatch originalhost BASTION exec \"true\"\n  Port 22\nMatch host=bastion\n  Port 23\nHost legacy\n  ProxyCommand ssh -W %h:%p ops@bastion\n",
+        );
+        let own = 0..2;
+        let found = mentions(&file, own.clone(), "bastion", "jump", false);
+        let summary: Vec<(usize, &str, bool)> = found.iter().map(|m| (m.line, m.keyword.as_str(), m.rewritten)).collect();
+        assert_eq!(summary, [(3, "ProxyJump", true), (5, "ProxyJump", true), (6, "Host", false), (8, "Match", true), (13, "ProxyCommand", false)]);
+        let renamed = rename_mentions(&file, own.clone(), "bastion", "jump", false).to_text();
+        assert!(renamed.starts_with("Host bastion\n"), "the own block is the form's");
+        assert!(renamed.contains("  ProxyJump jump # via\n") && renamed.contains("ProxyJump admin@jump:2222,web1\n"));
+        assert!(renamed.contains("Host bast* !bastion-old\n") && renamed.contains("Match originalhost jump exec true\n"));
+        assert!(renamed.contains("Match host=bastion\n"), "Match host compares the HostName here");
+        let by_host = rename_mentions(&file, own.clone(), "bastion", "jump", true).to_text();
+        assert!(by_host.contains("Match host=jump\n"));
+        // deleting: the exact mentions only
+        let lines: Vec<usize> = mentions(&file, own, "bastion", "bastion", false).iter().map(|m| m.line).collect();
+        assert_eq!(lines, [3, 5, 8, 13]);
     }
 
     #[test]

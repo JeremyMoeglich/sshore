@@ -31,6 +31,8 @@ pub(crate) struct HostPage {
     others_before: Option<Vec<Other>>,
     /// The config already includes itself: not this edit's fault.
     looped_before: bool,
+    /// The host has no HostName, so `Match host` lists compare its alias and name it.
+    by_host: bool,
     original: HostEdit,
     edit: HostEdit,
     /// The file the host is saved to; another than its current one moves it.
@@ -69,6 +71,8 @@ struct Plan {
     blocking: bool,
     /// Other hosts the save changes, as `web2 (Port)`.
     others: Vec<String>,
+    /// Renaming: lines naming the host that are left as they are, as `config:9 (Host)`.
+    untouched: Vec<String>,
 }
 
 impl Plan {
@@ -120,11 +124,13 @@ impl Other {
         Self { host_name: effective.host_name(), signature: signature(&effective), reads, alias }
     }
 
-    /// Whether editing the block at `before` (file, line from 1) into one headed by `patterns`
+    /// Whether editing the block at `before` (file, line from 1) into one headed by `patterns`,
+    /// and the lines in `renamed` (blocks as file and line from 1, `None` for the top of a file),
     /// can change what applies to this host: only blocks that apply to a host change it.
-    fn touched_by(&self, before: Option<&(PathBuf, usize)>, patterns: Option<&[String]>) -> bool {
+    fn touched_by(&self, before: Option<&(PathBuf, usize)>, patterns: Option<&[String]>, renamed: &[Option<(PathBuf, usize)>]) -> bool {
         before.is_some_and(|before| self.reads.contains(before))
             || patterns.is_some_and(|patterns| effective::host_matches(&self.alias, patterns) || effective::host_matches(&self.host_name, patterns))
+            || renamed.iter().any(|block| block.as_ref().is_none_or(|block| self.reads.contains(block)))
     }
 }
 
@@ -143,13 +149,16 @@ impl HostPage {
     }
 
     fn new(hosts: &Hosts, existing: Option<(String, PathBuf)>, header: usize, original: HostEdit, file: PathBuf, loaded: Vec<Loaded>) -> Self {
-        let looped_before = include_loop(&overlay(&loaded, &[])).is_some();
+        let files = overlay(&loaded, &[]);
+        let looped_before = include_loop(&files).is_some();
+        let by_host = existing.as_ref().is_some_and(|(alias, _)| effective::evaluate(Destination::host(alias), &files).get("hostname").is_none());
         let mut page = Self {
             focus_name: existing.is_none(),
             existing,
             header,
             others_before: None,
             looped_before,
+            by_host,
             edit: original.clone(),
             original,
             file,
@@ -261,7 +270,7 @@ impl HostPage {
         let edit = HostEdit { alias: alias.to_string(), ..self.edit.clone() };
         let target = self.index(&self.file)?;
         let gone = || format!("{} is no longer in its file; discard and reload", self.original.alias);
-        let (writes, header) = match &self.existing {
+        let (mut writes, header) = match &self.existing {
             Some((_, file)) if *file == self.file => {
                 let config = &self.loaded[target].config;
                 let block = self.own_block().ok_or_else(gone)?;
@@ -284,8 +293,9 @@ impl HostPage {
                 (vec![(target, config)], header)
             }
         };
+        let end = writes[0].1.blocks().into_iter().find(|block| block.header() == header).map_or(header + 1, |block| block.body().end);
+        let (renamed, untouched) = self.rename_mentions(alias, &mut writes, target, header..end);
         let config = &writes[0].1;
-        let end = config.blocks().into_iter().find(|block| block.header() == header).map_or(header + 1, |block| block.body().end);
         let mut problems: Vec<Problem> = edit::check(config).into_iter().filter(|problem| (header..end).contains(&problem.line)).collect();
         // ssh reads every line of every file, so a problem anywhere breaks all hosts; those the
         // files already had do not stop saving
@@ -311,37 +321,62 @@ impl HostPage {
             .others_before
             .iter()
             .flatten()
-            .filter(|other| other.alias != alias && other.touched_by(old.as_ref().map(|(_, block)| block), patterns))
+            .filter(|other| other.alias != alias && other.touched_by(old.as_ref().map(|(_, block)| block), patterns, &renamed))
             .filter_map(|other| {
                 let changed = differences(&other.signature, &signature(&effective::evaluate(Destination::host(&other.alias), &files)));
                 (!changed.is_empty()).then(|| format!("{} ({changed})", other.alias))
             })
             .collect();
-        Ok(Plan { writes, block: (self.file.clone(), header..end), effective, problems, blocking, others })
+        Ok(Plan { writes, block: (self.file.clone(), header..end), effective, problems, blocking, others, untouched })
     }
 
-    /// Lines outside the host's block that name it: jump hosts, `Match host` lists, other
-    /// blocks' `Host` patterns. As `config:9 (ProxyJump)`.
+    /// Renaming: rewrites the lines elsewhere that name the host exactly (jump hosts, `Host` and
+    /// `Match` lists) in `writes`; `own` is its block in the target file. Returns the blocks
+    /// changed, as read (file and line from 1, `None` for the top of a file), and the lines left as
+    /// they are (patterns matching only one of the names, commands), as `config:9 (Host)`.
+    fn rename_mentions(&self, alias: &str, writes: &mut Vec<(usize, ConfigFile)>, target: usize, own: Range<usize>) -> (Vec<Option<(PathBuf, usize)>>, Vec<String>) {
+        let (mut renamed, mut untouched) = (Vec::new(), Vec::new());
+        let Some((old, file)) = self.existing.as_ref().filter(|(old, _)| old != alias) else { return (renamed, untouched) };
+        for (index, loaded) in self.loaded.iter().enumerate() {
+            let own_before = self.own_block().filter(|_| loaded.path == *file).map_or(0..0, |block| block.header()..block.body().end);
+            let found = edit::mentions(&loaded.config, own_before, old, alias, self.by_host);
+            let blocks = loaded.config.blocks();
+            for mention in &found {
+                if mention.rewritten {
+                    let block = blocks.iter().find(|block| block.header() <= mention.line && mention.line < block.body().end);
+                    renamed.push(block.map(|block| (loaded.path.clone(), block.header() + 1)));
+                } else {
+                    let place = source_label(&Source::Line { file: loaded.path.clone(), line: mention.line + 1 });
+                    let what = match mention.keyword.eq_ignore_ascii_case("ProxyCommand") {
+                        true => "a command".to_string(),
+                        false => format!("a {} pattern", mention.keyword),
+                    };
+                    untouched.push(format!("{place} ({what})"));
+                }
+            }
+            if found.iter().any(|mention| mention.rewritten) {
+                let position = writes.iter().position(|(written, _)| *written == index);
+                let current = position.map_or(&loaded.config, |position| &writes[position].1);
+                let own = if index == target { own.clone() } else { 0..0 };
+                let config = edit::rename_mentions(current, own, old, alias, self.by_host);
+                match position {
+                    Some(position) => writes[position].1 = config,
+                    None => writes.push((index, config)),
+                }
+            }
+        }
+        (renamed, untouched)
+    }
+
+    /// Lines outside the host's block that name it: jump hosts, `Match` lists, other blocks'
+    /// `Host` patterns. As `config:9 (ProxyJump)`.
     fn references(&self) -> Vec<String> {
         let Some((alias, file)) = &self.existing else { return Vec::new() };
         let mut found = Vec::new();
         for loaded in &self.loaded {
-            let own = (&loaded.path == file).then(|| self.own_block().map(|block| block.header()..block.body().end)).flatten();
-            for (index, line) in loaded.config.lines().iter().enumerate() {
-                let Some((keyword, args)) = line.directive() else { continue };
-                if own.as_ref().is_some_and(|own| own.contains(&index))
-                    || !["proxyjump", "match", "host"].contains(&keyword.to_ascii_lowercase().as_str())
-                {
-                    continue;
-                }
-                let names = args.iter().flat_map(|arg| arg.split(',')).map(|name| {
-                    let name = name.trim_start_matches('!').trim_start_matches("ssh://");
-                    let name = name.rsplit_once('@').map_or(name, |(_, host)| host);
-                    name.split(':').next().unwrap_or_default()
-                });
-                if names.into_iter().any(|name| name == alias) {
-                    found.push(format!("{} ({keyword})", source_label(&Source::Line { file: loaded.path.clone(), line: index + 1 })));
-                }
+            let own = self.own_block().filter(|_| loaded.path == *file).map_or(0..0, |block| block.header()..block.body().end);
+            for mention in edit::mentions(&loaded.config, own, alias, alias, self.by_host) {
+                found.push(format!("{} ({})", source_label(&Source::Line { file: loaded.path.clone(), line: mention.line + 1 }), mention.keyword));
             }
         }
         found
@@ -428,11 +463,15 @@ impl HostPage {
                 if std::mem::take(&mut self.focus_name) {
                     name.request_focus();
                 }
-                if self.alias().is_some_and(|old| old != self.edit.alias.trim()) {
-                    let references = self.references();
-                    if !references.is_empty() {
-                        theme::note(ui, &format!("The old name stays in {}; change those yourself if needed.", references.join(", ")), palette.warning);
-                    }
+                if self.alias().is_some_and(|old| old != self.edit.alias.trim())
+                    && let Some(plan) = self.shown()
+                    && !plan.untouched.is_empty()
+                {
+                    let text = format!(
+                        "Not rewritten, check these yourself: {}.",
+                        plan.untouched.join(", ")
+                    );
+                    theme::note(ui, &text, palette.warning);
                 }
                 self.sharing_note(ui);
             });
