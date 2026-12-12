@@ -234,6 +234,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     "softbuffer::Buffer::present",
                 ))?;
                 self.software_backend.opening_frame = None;
+                self.software_backend.presented();
                 self.window.request_redraw();
             }
         }
@@ -294,6 +295,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 }
 
 enum UserEvent {
+    // sshore: a second launch must also reach a minimized window that isn't repainting.
+    Activate,
     RequestRepaint {
         /// What to repaint.
         viewport_id: egui::ViewportId,
@@ -352,6 +355,17 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
         }
         if let Self::Running(state) = self {
             match event {
+                UserEvent::Activate => {
+                    // On Wayland focus_window is a no-op. Winit's attention request
+                    // uses xdg_activation, leaving focus policy to the compositor.
+                    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+                    if winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop) {
+                        state.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                        return;
+                    }
+                    state.window.set_minimized(false);
+                    state.window.focus_window();
+                }
                 UserEvent::RequestRepaint {
                     viewport_id,
                     when,
@@ -776,6 +790,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                         "softbuffer::Buffer::present",
                     ))?;
 
+                self.software_backend.presented();
                 self.software_backend.last_frame_time = start.map(|a| a.elapsed());
             }
 
@@ -825,6 +840,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 ///
 /// ```
 pub struct SoftwareBackend {
+    // sshore: both the pre-rendered and the resized first frame count.
+    on_presented: Option<Box<dyn FnOnce() + Send>>,
     // sshore: real opening frame rendered concurrently with window system setup.
     opening_frame: Option<OpeningFrame>,
     capture_frame_time: bool,
@@ -832,6 +849,12 @@ pub struct SoftwareBackend {
 }
 
 impl SoftwareBackend {
+    fn presented(&mut self) {
+        if let Some(ready) = self.on_presented.take() {
+            ready();
+        }
+    }
+
     /// Returns true if the frame time for the next frame is captured.
     pub fn is_capture_frame_time(&self) -> bool {
         self.capture_frame_time
@@ -1211,9 +1234,12 @@ impl OpeningFrame {
     }
 }
 
+/// Starts the app. After the first presentation, give the caller a way to
+/// request activation from another thread.
 pub fn run_app_with_software_backend<T: App + Send>(
     settings: SoftwareBackendAppConfiguration,
     mut egui_app_factory: impl FnMut(Context) -> T + Send,
+    on_presented: impl FnOnce(Box<dyn Fn() + Send>) + Send + 'static,
 ) -> Result<(), SoftwareBackendAppError> {
     let mut egui_software_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
         .with_allow_raster_opt(settings.allow_raster_opt)
@@ -1224,11 +1250,12 @@ pub fn run_app_with_software_backend<T: App + Send>(
     // needs neither to paint the initial search view. Keep the same app, font
     // atlas and renderer so the next pass can use incremental texture updates.
     let size = settings.viewport_builder.inner_size;
-    let (event_loop, (egui_ctx, mut first, software_backend)) = std::thread::scope(|scope| {
+    let (event_loop, (egui_ctx, mut first, mut software_backend)) = std::thread::scope(|scope| {
         let prepare = scope.spawn(|| {
             let ctx = Context::default();
             let mut app = egui_app_factory(ctx.clone());
             let mut backend = SoftwareBackend {
+                on_presented: None,
                 capture_frame_time: false,
                 last_frame_time: None,
                 opening_frame: None,
@@ -1246,6 +1273,12 @@ pub fn run_app_with_software_backend<T: App + Send>(
         SoftwareBackendAppError::soft_buffer("softbuffer::Context::new"),
     )?;
 
+    let activation = event_loop.create_proxy();
+    software_backend.on_presented = Some(Box::new(move || {
+        on_presented(Box::new(move || {
+            let _ = activation.send_event(UserEvent::Activate);
+        }));
+    }));
     let event_loop_proxy = event_loop.create_proxy();
     egui_ctx.set_request_repaint_callback(move |info| {
         let when = Instant::now() + info.delay;

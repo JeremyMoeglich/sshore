@@ -26,7 +26,7 @@ use crate::store_dialog::{self, StoreDialog, UnlockChoice};
 use crate::theme::{self, Kind};
 use crate::sync;
 
-pub fn run() {
+pub fn run(on_presented: impl FnOnce(Box<dyn Fn() + Send>) + Send + 'static) -> Result<(), String> {
     let config = SoftwareBackendAppConfiguration::new()
         .inner_size(Some(vec2(960.0, 600.0)))
         .min_inner_size(Some(vec2(704.0, 410.0)))
@@ -35,10 +35,7 @@ pub fn run() {
         .app_id(Some("sshore".into()))
         // X11 and Windows; Wayland compositors take the icon from the desktop entry named after the app id
         .icon(window_icon());
-    if let Err(err) = egui_software_backend::run_app_with_software_backend(config, Sshore::new) {
-        eprintln!("sshore: {err}");
-        std::process::exit(1);
-    }
+    egui_software_backend::run_app_with_software_backend(config, Sshore::new, on_presented).map_err(|err| err.to_string())
 }
 
 fn window_icon() -> Option<std::sync::Arc<egui::IconData>> {

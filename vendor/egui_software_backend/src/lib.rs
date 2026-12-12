@@ -52,7 +52,7 @@
 //!            .inner_size(Some(vec2(500.0, 300.0)))
 //!            .title(Some("Simple example".to_string()));
 //!
-//!        egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
+//!        egui_software_backend::run_app_with_software_backend(settings, EguiApp::new, |_| {})
 //!            //Can fail if winit fails to create the window
 //!            .expect("Failed to run app")
 //!    }

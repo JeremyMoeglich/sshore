@@ -33,4 +33,6 @@
   - `src/winit.rs` also prepares the first frame in parallel with window setup. The app and
     its factory must be `Send`. The window and clipboard stay on the main thread. On local X11,
     `x11rb` reads the display DPI so we can prepare a scaled frame before the window opens.
+  - `run_app_with_software_backend` calls the launcher once the first frame is presented.
+    Its activation callback posts a native event, including while the window is minimized.
   - `Cargo.toml`: egui-winit's `clipboard` feature, so copy and paste work.

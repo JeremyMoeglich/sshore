@@ -2,7 +2,7 @@
 Type=Application
 Name=sshore
 Comment=SSH connection manager on top of ssh_config
-Exec=sshore
+Exec=sshore --desktop
 Icon=sshore
 Terminal=false
 Categories=Network;RemoteAccess;
