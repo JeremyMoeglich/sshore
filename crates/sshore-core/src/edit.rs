@@ -624,7 +624,7 @@ fn body_range(file: &ConfigFile, block: Option<&Block>) -> Range<usize> {
             while end > 0 && is_blank(&file.lines()[end - 1]) {
                 end -= 1;
             }
-            0..end
+            usize::from(crate::sync::target(file).is_some()).min(end)..end
         }
     }
 }
@@ -939,7 +939,7 @@ impl Loaded {
         Ok(path)
     }
 
-    fn write_backing_up_to(&self, backups: &Path, config: &ConfigFile) -> Result<(), String> {
+    pub(crate) fn write_backing_up_to(&self, backups: &Path, config: &ConfigFile) -> Result<(), String> {
         let path = self.unchanged()?;
         paths::backup(backups, &path, &self.bytes, "conf", BACKUPS)?;
         // a file written with CRLF (Windows editors) keeps them

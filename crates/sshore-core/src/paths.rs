@@ -85,12 +85,20 @@ pub fn backup(dir: &Path, path: &Path, bytes: &[u8], extension: &str, keep: usiz
     }
     let target = dir.join(format!("{prefix}{millis}.{extension}"));
     // as private as sshore's other files, whatever the shared original allows
-    write_private(&target, bytes).map_err(|err| format!("backup {}: {err}", target.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let save_backup = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&target).map_err(|e| e.error)?;
+        sync_directory(dir)
+    };
+    save_backup().map_err(|err| format!("backup {}: {err}", target.display()))?;
 
     let mut backups: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
@@ -114,32 +122,60 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// Replaces `path` with `bytes` atomically, keeping its permissions, unless its content is no
-/// longer `original` (someone saved it meanwhile; their change must not be lost). The window
-/// between that check and the rename remains; neither KeePass clients nor editors lock files.
+pub(crate) fn lock_for(file: &File, timeout: std::time::Duration) -> std::io::Result<()> {
+    // std maps this to flock(LOCK_EX | LOCK_NB) or an exclusive
+    // LockFileEx range including byte zero. Keep that mapping interoperable.
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    return Err(std::io::Error::other("another writer is still saving"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Stage a complete file in the same directory. Check the original as late as
+/// possible because some editors do not participate in the write lock protocol.
 pub fn replace(path: &Path, bytes: &[u8], original: &[u8]) -> Result<(), String> {
+    if try_replace(path, bytes, original)? {
+        Ok(())
+    } else {
+        Err(format!("{} changed while saving; nothing was written, try again", path.display()))
+    }
+}
+
+/// A false result means the staged file was discarded without replacing the original.
+/// Only that outcome permits the KDBX writer to merge against a more recent revision.
+pub(crate) fn try_replace(path: &Path, bytes: &[u8], original: &[u8]) -> Result<bool, String> {
     let dir = path.parent().ok_or_else(|| format!("{} has no directory", path.display()))?;
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = dir.join(format!(".{name}.sshore-{}.tmp", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        let mut file = File::create(&temp)?;
+    let stage = || -> std::io::Result<tempfile::TempPath> {
+        let mut file = tempfile::Builder::new().prefix(".sshore-").tempfile_in(dir)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
-        let permissions = std::fs::metadata(path)?.permissions();
-        std::fs::set_permissions(&temp, permissions)
+        file.as_file().set_permissions(std::fs::metadata(path)?.permissions())?;
+        file.as_file().sync_all()?;
+        Ok(file.into_temp_path())
     };
-    if let Err(err) = write() {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("{}: {err}", temp.display()));
-    }
+    let temp = stage().map_err(|err| format!("{}: {err}", path.display()))?;
     if read(path)? != original {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("{} changed while saving; nothing was written, try again", path.display()));
+        return Ok(false);
     }
-    swap(&temp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&temp);
-        format!("{}: {err}", path.display())
-    })
+    swap(&temp, path).map_err(|err| format!("{}: {err}", path.display()))?;
+    sync_directory(dir).map_err(|err| format!("{} was replaced, but directory sync failed: {err}", path.display()))?;
+    Ok(true)
 }
 
 /// Puts `temp` in place of `path`.
@@ -165,4 +201,27 @@ fn swap(temp: &Path, path: &Path) -> std::io::Result<()> {
         ReplaceFileW(path.as_ptr(), temp.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null_mut(), std::ptr::null_mut())
     };
     if replaced == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_preserves_external_changes_and_leaves_no_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.kdbx");
+        write_private(&db, b"external").unwrap();
+        assert!(replace(&db, b"ours", b"older").is_err());
+        assert_eq!(read(&db).unwrap(), b"external");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        replace(&db, b"ours", b"external").unwrap();
+        assert_eq!(read(&db).unwrap(), b"ours");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(db).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
 }
