@@ -1,16 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 100 100">
-  <!-- sshore's icon ("Dusk"): a prompt in the evening sky above the shore -->
+  <!-- sshore's icon ("Dusk"): a prompt in the evening sky above the shore.
+       No clipPath: KDE's SVG renderer ignores it, so the shapes carry the rounded corners themselves. -->
   <defs>
-    <clipPath id="tile"><rect width="100" height="100" rx="22"/></clipPath>
     <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#0e2a3d"/><stop offset=".45" stop-color="#4a3478"/><stop offset=".7" stop-color="#ef7a5a"/>
     </linearGradient>
   </defs>
-  <g clip-path="url(#tile)">
-    <rect width="100" height="100" fill="url(#sky)"/>
-    <path d="M0 71 Q25 63 50 71 T100 71 V100 H0Z" fill="#e9c88e"/>
-    <path d="M0 64 Q25 56 50 64 T100 64" fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="3"/>
-  </g>
+  <rect width="100" height="100" rx="22" fill="url(#sky)"/>
+  <path d="M0 71 Q25 63 50 71 T100 71 V78 A22 22 0 0 1 78 100 H22 A22 22 0 0 1 0 78 Z" fill="#e9c88e"/>
+  <path d="M0 64 Q25 56 50 64 T100 64" fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="3"/>
   <g fill="none" stroke="#fff6e5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
     <path d="M29 20 L43 31 L29 42"/><path d="M50 42 H71"/>
   </g>
