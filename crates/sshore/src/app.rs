@@ -897,12 +897,13 @@ impl Sshore {
             (None, _) => String::new(),
         };
         egui::ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
-            egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 10, bottom: 24 }).show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(720.0));
-                match self.page {
-                    Some(_) => self.show_page(ui),
-                    None => self.nothing_selected(ui),
+            egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 10, bottom: 24 }).show(ui, |ui| match self.page {
+                Some(_) => {
+                    // pages read best as one column; the empty state centres in the whole panel
+                    ui.set_max_width(ui.available_width().min(720.0));
+                    self.show_page(ui)
                 }
+                None => self.nothing_selected(ui),
             });
         });
     }
