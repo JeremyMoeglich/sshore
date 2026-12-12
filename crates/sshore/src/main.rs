@@ -1,9 +1,11 @@
 mod app;
 mod file_page;
+mod group_picker;
 mod host_page;
 mod icons;
 mod page;
 mod store_dialog;
+mod sync;
 mod theme;
 
 use sshore_core::{askpass, ssh};

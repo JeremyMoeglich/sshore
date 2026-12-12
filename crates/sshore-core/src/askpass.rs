@@ -13,8 +13,9 @@
 //!
 //! Started from the unlocked app, the connection gets its hosts' saved passwords [handed
 //! over](crate::handover) and never opens the database to read them. Otherwise the database is
-//! opened with the key kept in the kernel keyring or asked for on the terminal, and only when a
-//! saved password exists for the prompt.
+//! opened with the key kept in the selected keyring or asked for on the terminal, and only when a
+//! saved password exists for the prompt. After consent, a [return ticket](crate::handover::save)
+//! lets the unlocked UI do the save. Without a willing UI, askpass can open KeePass itself.
 //!
 //! Passwords reach ssh only through the pipe it reads askpass's answer from; never through
 //! arguments, environment variables or unencrypted files.
@@ -27,10 +28,11 @@ use keepass::Database;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::handover::save::{Permit, Ticket};
 use crate::settings::Settings;
-use crate::store::{self, Contents, Index, StoreConfig, StoreKey, StoredEntry, never_save};
+use crate::store::{self, Decrypted, Index, StoreConfig, StoreKey, WriteAccess, never_save};
 use crate::effective::{self, Destination, Files};
-use crate::{handover, keyring, paths};
+use crate::{handover, paths};
 
 /// Set for ssh by `sshore connect`: the connection's state file. Its presence makes sshore act
 /// as askpass.
@@ -69,6 +71,8 @@ impl Hop {
 #[derive(Serialize, Deserialize)]
 struct HandedOver {
     saved: Vec<Saved>,
+    #[serde(default)]
+    tickets: Vec<Ticket>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,19 +83,34 @@ struct Saved {
     password: Zeroizing<String>,
 }
 
-/// Looks up the saved passwords for a connection to `alias` and its jump hosts in the unlocked
-/// `database` and hands them over; pass the token to `sshore connect --handover`.
-pub fn hand_over(alias: &str, database: &Database, config: &StoreConfig) -> Result<handover::Token, String> {
-    let saved = hops(alias)
-        .into_iter()
-        .flat_map(|hop| hop.users.into_iter().map(move |user| (hop.alias.clone(), user)))
-        .filter_map(|(alias, user)| {
-            let (title, password) = store::password(database, config, &alias, &user)?;
-            Some(Saved { alias, user, title, password })
-        })
-        .collect();
-    let text = Zeroizing::new(toml::to_string(&HandedOver { saved }).map_err(|err| err.to_string())?);
-    handover::create(text.as_bytes())
+/// Keep permits in the UI. Only the encrypted handover carries their counterparts.
+pub struct Handoff {
+    pub token: handover::Token,
+    pub permits: Vec<Permit>,
+}
+
+pub fn hand_over(alias: &str, database: &Database, config: &StoreConfig, inbox: Option<PathBuf>) -> Result<Handoff, String> {
+    let mut saved = Vec::new();
+    let mut tickets = Vec::new();
+    let mut permits = Vec::new();
+    let destination = store::Destination::for_store(database, config);
+    for hop in hops(alias) {
+        for user in hop.users {
+            let alias = hop.alias.clone();
+            let entry = store::password(database, config, &alias, &user);
+            if let (Some(dir), Some(destination)) = (&inbox, &destination) {
+                let previous = entry.as_ref().map(|(_, password)| password.clone());
+                let (ticket, permit) = Ticket::issue(dir, config, destination, &alias, &user, &hop.names, previous)?;
+                tickets.push(ticket);
+                permits.push(permit);
+            }
+            if let Some((title, password)) = entry {
+                saved.push(Saved { alias, user, title, password });
+            }
+        }
+    }
+    let text = Zeroizing::new(toml::to_string(&HandedOver { saved, tickets }).map_err(|err| err.to_string())?);
+    Ok(Handoff { token: handover::create(text.as_bytes())?, permits })
 }
 
 /// The per-connection state: which `user@host` prompts already got a saved password, so a
@@ -153,10 +172,10 @@ pub fn remove_stale() {
 }
 
 /// The passwords the app handed over for this connection, if it did.
-fn handed_over(session: &std::path::Path) -> Option<Vec<Saved>> {
+fn handed_over(session: &std::path::Path) -> Option<HandedOver> {
     let key = std::env::var(HANDOVER_KEY_VAR).ok()?;
     let text = handover::read(&handed_over_file(session), &key)?;
-    std::str::from_utf8(&text).ok().and_then(|text| toml::from_str::<HandedOver>(text).ok()).map(|handed_over| handed_over.saved)
+    std::str::from_utf8(&text).ok().and_then(|text| toml::from_str::<HandedOver>(text).ok())
 }
 
 /// The hosts a connection to `alias` authenticates to: it and, recursively, its jump hosts.
@@ -309,48 +328,75 @@ fn password(prompt: &str, user: &str, host: &str) -> std::io::Result<Zeroizing<S
     let session = std::env::var_os(SESSION_VAR).map(PathBuf::from);
     let attempt = format!("{user}@{host}");
     let rejected = session.as_deref().is_none_or(|file| attempted(file, &attempt));
-    let mut key = None;
-    // the user skipped unlocking the database: leave it alone for this prompt
-    let mut skipped = false;
+    // A replacement prompt also needs its ticket, even though we must never
+    // answer it automatically with the rejected password again.
+    let handed = session.as_deref().and_then(handed_over);
+    let mut save = SavePrompt { config, settings: &settings, alias: &hop.alias, user, access: None, ticket: None, previous: None, replace: rejected };
     if rejected {
         tty::say("sshore: the saved password was not accepted.");
-    } else if let Some(saved) = session.as_deref().and_then(handed_over) {
-        // the app looked the passwords up already; without one for this host nothing is saved
-        if let Some(saved) = saved.into_iter().find(|saved| saved.alias == hop.alias && saved.user == user) {
-            if let Some(file) = &session {
-                mark(file, &attempt);
+    }
+    if let Some(handed) = handed {
+        save.ticket = handed.tickets.into_iter().find(|t| t.matches(config, &hop.alias, user, host));
+        if let Some(saved) = handed.saved.into_iter().find(|saved| saved.alias == hop.alias && saved.user == user) {
+            if !rejected {
+                if let Some(file) = &session {
+                    mark(file, &attempt);
+                }
+                tty::say(&format!("sshore: using the password from KeePass entry \"{}\".", saved.title));
+                return Ok(saved.password);
             }
-            tty::say(&format!("sshore: using the password from KeePass entry \"{}\".", saved.title));
-            return Ok(saved.password);
+            save.previous = Some(saved.password);
         }
-    } else {
+    } else if !rejected {
         // ask for the database password only if the index says there is something to unlock it
         // for; a key kept in the keyring opens it anyway
         let ask = Index::load(config).is_none_or(|entries| store::find_entry(&entries, &hop.alias, user).is_some());
         match unlock(config, &settings, &format!("{user}@{}", hop.alias), ask) {
-            Some((unlocked, database)) => {
-                if let Some((title, password)) = store::password(&database, config, &hop.alias, user) {
+            Some(database) => {
+                if let Some((title, password)) = store::password(database.database(), config, &hop.alias, user) {
                     if let Some(file) = &session {
                         mark(file, &attempt);
                     }
                     tty::say(&format!("sshore: using the password from KeePass entry \"{title}\"."));
                     return Ok(password);
                 }
-                key = Some(unlocked);
+                if database.read_only().is_some() {
+                    return tty::ask_hidden(prompt);
+                }
+                save.access = Some(database.access);
             }
-            None => skipped = ask,
+            None if ask => return tty::ask_hidden(prompt),
+            None => {}
         }
     }
     let typed = tty::ask_hidden(prompt)?;
-    if !typed.is_empty() && !skipped {
-        offer_save(config, &settings, &hop.alias, user, &typed, key, rejected);
+    if !typed.is_empty() {
+        offer_save(save, &typed);
     }
     Ok(typed)
 }
 
-/// After the user typed a password: offers to save it, or to replace the rejected saved one.
-fn offer_save(config: &StoreConfig, settings: &Settings, alias: &str, user: &str, password: &str, key: Option<StoreKey>, replace: bool) {
+struct SavePrompt<'a> {
+    config: &'a StoreConfig,
+    settings: &'a Settings,
+    alias: &'a str,
+    user: &'a str,
+    access: Option<WriteAccess>,
+    ticket: Option<Ticket>,
+    previous: Option<Zeroizing<String>>,
+    replace: bool,
+}
+
+/// Only explicit terminal consent can initiate a write. Askpass itself is
+/// already a separate process, with a controlling terminal for fallback unlock.
+fn offer_save(save: SavePrompt<'_>, password: &str) {
+    let SavePrompt { config, settings, alias, user, access, ticket, previous, replace } = save;
     if !replace && never_save::contains(alias, user) {
+        return;
+    }
+    // A linked database can be read-only. Check its header without asking for the key.
+    let version = std::fs::File::open(&config.database).ok().and_then(|mut file| Database::get_version(&mut file).ok());
+    if version.is_some_and(|version| !version.supports_save()) {
         return;
     }
     let question = if replace {
@@ -370,27 +416,54 @@ fn offer_save(config: &StoreConfig, settings: &Settings, alias: &str, user: &str
     if !is_yes(&answer) {
         return;
     }
-    let Some(key) = key.or_else(|| unlock(config, settings, "to save the password", true).map(|(key, _)| key)) else { return };
+    if Settings::load().store.as_ref() != Some(config) {
+        tty::say("sshore: the KeePass link changed while prompting. Nothing was saved.");
+        return;
+    }
     tty::say("sshore: saving…");
-    match store::save_password(config, &key, alias, user, password) {
+    let result = if let Some(result) = ticket.as_ref().and_then(|ticket| ticket.send(password)) {
+        result
+    } else {
+        if ticket.is_some() {
+            tty::say("sshore: the app is unavailable. Opening KeePass in this terminal.");
+        }
+        let Some(access) = access.or_else(|| unlock(config, settings, "to save the password", true).map(|db| db.access)) else { return };
+        let expected = if replace && previous.is_none() && ticket.is_none() {
+            store::Expected::Any
+        } else {
+            store::Expected::Password { previous: previous.as_ref().map(|p| p.as_str()), destination: ticket.as_ref().map(|t| &t.destination) }
+        };
+        access.save_password(config, alias, user, password, expected).map(|(title, updated)| {
+            Index::write(config, &updated.contents);
+            title
+        })
+    };
+    match result {
         Ok(title) => {
-            Index::add(config, StoredEntry { title: title.clone(), username: user.to_string() });
             tty::say(&format!("sshore: saved as KeePass entry \"{title}\"."));
         }
-        Err(err) => tty::say(&format!("sshore: could not save the password: {err}")),
+        Err(err) => tty::say(&format!("sshore: KeePass save failed or unconfirmed. {err}")),
     }
 }
 
 /// The database key from the keyring, or, if `ask`, asked for on the terminal. Remembers a typed
 /// key in the keyring for as long as the settings say, so the app and later connections unlock
 /// too.
-fn unlock(config: &StoreConfig, settings: &Settings, purpose: &str, ask: bool) -> Option<(StoreKey, Database)> {
-    if let Some(key) = keyring::load(&config.database) {
-        match store::open(&config.database, &key) {
-            Ok(database) => return Some(opened(config, key, database)),
-            // the kept key no longer opens the database, e.g. after a password change
-            Err(_) => keyring::remove(&config.database),
+fn unlock(config: &StoreConfig, settings: &Settings, purpose: &str, ask: bool) -> Option<Decrypted> {
+    let mode = settings.keepass_unlock;
+    match mode.load(&config.database) {
+        Ok(Some((key, lease))) => {
+            if let Ok(database) = Decrypted::open(&config.database, &key)
+                && !lease.expired()
+            {
+                return Some(opened(config, database));
+            }
+            // An offline database is not evidence that a persistent key is invalid.
+            // A successful manual unlock replaces an outdated key.
         }
+        Ok(None) => {}
+        Err(err) if ask => tty::say(&format!("sshore: Could not retrieve the KeePass key. {err}")),
+        Err(_) => {}
     }
     if !ask {
         return None;
@@ -408,12 +481,17 @@ fn unlock(config: &StoreConfig, settings: &Settings, purpose: &str, ask: bool) -
                 return None;
             }
         };
-        match store::open(&config.database, &key) {
+        match Decrypted::open(&config.database, &key) {
             Ok(database) => {
-                if settings.remember_hours > 0 {
-                    let _ = keyring::store(&config.database, &key, u64::from(settings.remember_hours) * 3600);
+                // The user may have changed the link or opted out of storage
+                // while this terminal was waiting for input.
+                let current = Settings::load();
+                if current.store.as_ref() == Some(config) && current.keepass_unlock == mode
+                    && let Err(err) = mode.store(&config.database, &key)
+                {
+                    tty::say(&format!("sshore: Could not remember this KeePass unlock. {err}"));
                 }
-                return Some(opened(config, key, database));
+                return Some(opened(config, database));
             }
             Err(err) => {
                 tty::say(&format!("sshore: {err}"));
@@ -426,9 +504,9 @@ fn unlock(config: &StoreConfig, settings: &Settings, purpose: &str, ask: bool) -
     None
 }
 
-fn opened(config: &StoreConfig, key: StoreKey, database: Database) -> (StoreKey, Database) {
-    Index::write(config, &Contents::read(&database));
-    (key, database)
+fn opened(config: &StoreConfig, database: Decrypted) -> Decrypted {
+    Index::write(config, &database.contents);
+    database
 }
 
 /// A missing state file means the connection is over (e.g. a lingering ControlMaster): answer

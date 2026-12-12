@@ -10,6 +10,11 @@
 //! fails to start, or the app closes first. Should the app crash instead, the file is useless
 //! without the token, which lived only in the app and the terminal's command line, and the next
 //! start removes it.
+//!
+//! The optional [save] channel has separate keys and a shorter lifetime. Its caller
+//! can request a password write after consent without acquiring a database key.
+
+pub mod save;
 
 use std::path::{Path, PathBuf};
 

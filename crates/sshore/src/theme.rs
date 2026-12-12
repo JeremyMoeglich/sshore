@@ -2,13 +2,15 @@
 //! drawn directly instead of with egui's stock buttons and lists.
 
 use egui::{
-    Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Label, Layout, Margin, Rect, Response, RichText,
-    Sense, Shadow, Stroke, TextEdit, TextStyle, Theme, Ui, Vec2, epaint::text::FontTweak, epaint::text::VariationCoords, vec2,
+    Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Label, Layout, Margin, Rect, Response, RichText, Sense, Shadow, Stroke,
+    TextEdit, TextStyle, Theme, Ui, Vec2, epaint::text::FontTweak, epaint::text::VariationCoords, vec2,
 };
 
 use crate::icons::Icon;
 
 pub struct Palette {
+    pub lilac: Color32,
+    pub toolbar: Color32,
     /// The details pane.
     pub background: Color32,
     /// The sidebar and the header above it.
@@ -30,48 +32,28 @@ pub struct Palette {
     pub warning: Color32,
 }
 
-const DARK: Palette = Palette {
-    background: Color32::from_rgb(0x1b, 0x1c, 0x1f),
-    sidebar: Color32::from_rgb(0x15, 0x16, 0x18),
-    surface: Color32::from_rgb(0x22, 0x23, 0x27),
-    input: Color32::from_rgb(0x12, 0x13, 0x15),
-    border: Color32::from_rgb(0x2e, 0x30, 0x35),
-    hover: Color32::from_rgb(0x25, 0x27, 0x2b),
-    selected: Color32::from_rgb(0x2c, 0x2f, 0x36),
-    text: Color32::from_rgb(0xe8, 0xe9, 0xec),
-    muted: Color32::from_rgb(0x9a, 0x9d, 0xa6),
-    faint: Color32::from_rgb(0x6a, 0x6d, 0x76),
-    accent: Color32::from_rgb(0x3d, 0x7b, 0xf2),
-    accent_hover: Color32::from_rgb(0x55, 0x8c, 0xf5),
-    on_accent: Color32::WHITE,
-    danger: Color32::from_rgb(0xf2, 0x6d, 0x6d),
-    warning: Color32::from_rgb(0xe3, 0xb3, 0x4f),
+pub const DARK: Palette = Palette {
+    background: Color32::from_rgb(0x18, 0x1a, 0x28),
+    sidebar: Color32::from_rgb(0x11, 0x13, 0x20),
+    toolbar: Color32::from_rgb(0x16, 0x18, 0x25),
+    surface: Color32::from_rgb(0x20, 0x22, 0x34),
+    input: Color32::from_rgb(0x12, 0x14, 0x20),
+    border: Color32::from_rgb(0x36, 0x39, 0x4d),
+    hover: Color32::from_rgb(0x29, 0x2c, 0x40),
+    selected: Color32::from_rgb(0x35, 0x32, 0x57),
+    text: Color32::from_rgb(0xf6, 0xf5, 0xfc),
+    muted: Color32::from_rgb(0xc2, 0xc6, 0xd9),
+    faint: Color32::from_rgb(0x9d, 0xa2, 0xbc),
+    accent: Color32::from_rgb(0xff, 0xad, 0x84),
+    accent_hover: Color32::from_rgb(0xff, 0xbe, 0x9d),
+    on_accent: Color32::from_rgb(0x30, 0x17, 0x25),
+    danger: Color32::from_rgb(0xff, 0x85, 0x8a),
+    warning: Color32::from_rgb(0xff, 0xd0, 0x8c),
+    lilac: Color32::from_rgb(0xbb, 0xaf, 0xff),
 };
 
-const LIGHT: Palette = Palette {
-    background: Color32::from_rgb(0xff, 0xff, 0xff),
-    sidebar: Color32::from_rgb(0xf5, 0xf5, 0xf7),
-    surface: Color32::from_rgb(0xfa, 0xfa, 0xfb),
-    input: Color32::from_rgb(0xff, 0xff, 0xff),
-    border: Color32::from_rgb(0xe0, 0xe1, 0xe5),
-    hover: Color32::from_rgb(0xea, 0xeb, 0xee),
-    selected: Color32::from_rgb(0xe0, 0xe6, 0xf3),
-    text: Color32::from_rgb(0x1d, 0x1e, 0x22),
-    muted: Color32::from_rgb(0x62, 0x65, 0x6e),
-    faint: Color32::from_rgb(0x9a, 0x9d, 0xa5),
-    accent: Color32::from_rgb(0x2f, 0x6b, 0xe6),
-    accent_hover: Color32::from_rgb(0x1f, 0x5a, 0xd4),
-    on_accent: Color32::WHITE,
-    danger: Color32::from_rgb(0xd0, 0x3b, 0x3b),
-    warning: Color32::from_rgb(0xa3, 0x66, 0x00),
-};
-
-pub fn palette(ui: &Ui) -> &'static Palette {
-    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
-}
-
-pub const RADIUS: u8 = 6;
-pub const CONTROL_HEIGHT: f32 = 32.0;
+pub const RADIUS: u8 = 7;
+pub const CONTROL_HEIGHT: f32 = 34.0;
 
 /// Adwaita Sans (an Inter derivative), subset to Latin, Greek and Cyrillic; one variable font
 /// for both weights.
@@ -87,18 +69,21 @@ pub fn medium(size: f32) -> FontId {
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
+    fonts.font_data.insert("Hack".into(), FontData::from_static(epaint_default_fonts::HACK_REGULAR).into());
     let weight = |weight: f32| FontTweak { coords: VariationCoords::new([("wght", weight)]), ..FontTweak::default() };
     fonts.font_data.insert("regular".into(), FontData::from_static(FONT).tweak(weight(400.0)).into());
-    fonts.font_data.insert("medium".into(), FontData::from_static(FONT).tweak(weight(560.0)).into());
+    fonts.font_data.insert("medium".into(), FontData::from_static(FONT).tweak(weight(610.0)).into());
     fonts.families.insert(FontFamily::Proportional, vec!["regular".into()]);
-    fonts.families.insert(FontFamily::Monospace, vec!["regular".into()]);
+    fonts.families.insert(FontFamily::Monospace, vec!["Hack".into(), "regular".into()]);
     fonts.families.insert(medium_family(), vec!["medium".into()]);
     ctx.set_fonts(fonts);
-    ctx.set_style_of(Theme::Dark, style(&DARK, egui::Visuals::dark()));
-    ctx.set_style_of(Theme::Light, style(&LIGHT, egui::Visuals::light()));
+    ctx.set_style_of(Theme::Dark, style());
+    ctx.set_theme(Theme::Dark);
 }
 
-fn style(palette: &Palette, mut visuals: egui::Visuals) -> egui::Style {
+fn style() -> egui::Style {
+    let mut visuals = egui::Visuals::dark();
+    let palette = &DARK;
     let text_styles = [
         (TextStyle::Small, FontId::proportional(12.0)),
         (TextStyle::Body, FontId::proportional(14.0)),
@@ -129,14 +114,14 @@ fn style(palette: &Palette, mut visuals: egui::Visuals) -> egui::Style {
     visuals.widgets.noninteractive = widget(palette.background, border, palette.text);
     visuals.widgets.inactive = widget(palette.input, border, palette.text);
     visuals.widgets.hovered = widget(palette.hover, Stroke::new(1.0, palette.faint), palette.text);
-    visuals.widgets.active = widget(palette.selected, Stroke::new(1.0, palette.accent), palette.text);
+    visuals.widgets.active = widget(palette.selected, Stroke::new(1.0, palette.lilac), palette.text);
     visuals.widgets.open = widget(palette.selected, border, palette.text);
-    visuals.selection.bg_fill = palette.accent.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0, palette.accent);
+    visuals.selection.bg_fill = palette.lilac.gamma_multiply(0.35);
+    visuals.selection.stroke = Stroke::new(1.0, palette.lilac);
     visuals.text_cursor.stroke = Stroke::new(1.5, palette.text);
     // also the placeholder text of inputs
     visuals.weak_text_color = Some(palette.faint);
-    visuals.hyperlink_color = palette.accent;
+    visuals.hyperlink_color = palette.lilac;
     visuals.error_fg_color = palette.danger;
     visuals.extreme_bg_color = palette.input;
     visuals.text_edit_bg_color = Some(palette.input);
@@ -146,7 +131,7 @@ fn style(palette: &Palette, mut visuals: egui::Visuals) -> egui::Style {
     visuals.window_stroke = border;
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.menu_corner_radius = CornerRadius::same(8);
-    let shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if visuals.dark_mode { 110 } else { 40 }) };
+    let shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) };
     visuals.window_shadow = shadow;
     visuals.popup_shadow = shadow;
     style.visuals = visuals;
@@ -168,14 +153,14 @@ pub fn icon_button_turned(ui: &mut Ui, icon: Icon, tip: &str, angle: f32) -> Res
 
 /// The look of an icon button in `rect`; `quiet` draws it fainter until hovered.
 pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon, quiet: bool, angle: f32) {
-    let palette = palette(ui);
+    let palette = &DARK;
     let painter = ui.painter();
     if response.hovered() || response.has_focus() {
         let fill = if response.is_pointer_button_down_on() { palette.selected } else { palette.hover };
         painter.rect_filled(rect, RADIUS, fill);
     }
     if response.has_focus() {
-        painter.rect_stroke(rect, RADIUS, Stroke::new(1.0, palette.accent), egui::StrokeKind::Inside);
+        painter.rect_stroke(rect, RADIUS, Stroke::new(1.0, palette.lilac), egui::StrokeKind::Inside);
     }
     let color = if response.hovered() {
         palette.text
@@ -201,7 +186,7 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<Icon>, label: &str) -> Respo
 }
 
 pub fn button_enabled(ui: &mut Ui, enabled: bool, kind: Kind, icon: Option<Icon>, label: &str) -> Response {
-    let palette = palette(ui);
+    let palette = &DARK;
     let text_color = match kind {
         Kind::Primary | Kind::Danger => palette.on_accent,
         Kind::Secondary => palette.text,
@@ -235,7 +220,7 @@ pub fn button_enabled(ui: &mut Ui, enabled: bool, kind: Kind, icon: Option<Icon>
 
 /// A single-line text field `CONTROL_HEIGHT` tall, optionally with an icon inside on the left.
 pub fn text_input(ui: &mut Ui, text: &mut String, hint: &str, icon: Option<Icon>, width: f32) -> egui::Response {
-    let hint = RichText::new(hint).color(palette(ui).faint);
+    let hint = RichText::new(hint).color(DARK.faint);
     text_edit(ui, TextEdit::singleline(text).hint_text(hint), icon, width)
 }
 
@@ -250,14 +235,14 @@ pub fn text_edit_with(ui: &mut Ui, edit: TextEdit<'_>, icon: Option<Icon>, actio
     let right = if action.is_some() { 38 } else { 10 };
     let edit = edit.margin(Margin { left, right, top: 7, bottom: 7 }).min_size(vec2(width, CONTROL_HEIGHT)).desired_width(width);
     let response = ui.add(edit);
-    let palette = palette(ui);
+    let palette = &DARK;
     if let Some(icon) = icon {
         let center = egui::pos2(response.rect.left() + 17.0, response.rect.center().y);
         icon.paint(ui.painter(), Rect::from_center_size(center, Vec2::splat(15.0)), palette.faint);
     }
     let clicked = action.is_some_and(|(icon, tip)| {
         let rect = Rect::from_center_size(egui::pos2(response.rect.right() - 18.0, response.rect.center().y), Vec2::splat(26.0));
-        let button = ui.interact(rect, response.id.with("action"), Sense::CLICK).on_hover_text(tip);
+        let button = ui.interact(rect, response.id.with("action"), Sense::CLICK).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
         paint_icon_button(ui, rect, &button, icon, true, 0.0);
         button.clicked()
     });
@@ -265,47 +250,84 @@ pub fn text_edit_with(ui: &mut Ui, edit: TextEdit<'_>, icon: Option<Icon>, actio
 }
 
 /// A sidebar entry: icon, text, and an action button shown while the pointer is on the entry
-/// or it is selected. Returns the entry's response and whether the action was clicked.
+/// or a host is selected. Returns the row response and clicks on its action and chevron.
 pub struct ListRow<'a> {
     pub selected: bool,
     pub icon: Icon,
     pub text: &'a str,
     pub font: FontId,
     pub text_color: Color32,
-    pub indent: f32,
+    pub file: Option<(usize, bool)>,
+    pub busy: bool,
+    pub enter: bool,
     pub action: (Icon, &'a str),
 }
 
 impl ListRow<'_> {
-    pub fn show(self, ui: &mut Ui) -> (Response, bool) {
-        let palette = palette(ui);
+    pub fn show(self, ui: &mut Ui) -> (Response, bool, bool) {
+        let palette = &DARK;
         // not focusable: the list is navigated with the arrow keys, not Tab
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::CLICK);
-        let action_rect = Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(24.0));
-        let action = ui.interact(action_rect, response.id.with("action"), Sense::CLICK).on_hover_text(self.action.1);
-        let hovered = response.hovered() || action.hovered();
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::CLICK);
+        if !ui.is_rect_visible(rect) {
+            return (response, false, false);
+        }
+        let mut action_rect = Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(24.0));
+        if self.enter && !self.busy {
+            action_rect.min.x -= 43.0;
+        }
+        let sense = if self.busy { Sense::hover() } else { Sense::CLICK };
+        let action = ui.interact(action_rect, response.id.with("action"), sense).on_hover_ui(|ui| {
+            if self.busy {
+                ui.label("Saving to KeePass…");
+            } else if self.enter {
+                ui.label(format!("Press Enter to connect to {}", self.text));
+            } else {
+                ui.label(self.action.1);
+            }
+        });
+        let fold = self.file.map(|(_, collapsed)| {
+            let arrow = Rect::from_center_size(rect.left_center() + vec2(11.0, 0.0), vec2(22.0, 30.0));
+            ui.interact(arrow, response.id.with("fold"), Sense::CLICK).on_hover_text(if collapsed { "Expand file" } else { "Collapse file" })
+        });
+        let hovered = response.hovered() || action.hovered() || fold.as_ref().is_some_and(Response::hovered);
         let painter = ui.painter();
         if self.selected {
             painter.rect_filled(rect, RADIUS, palette.selected);
         } else if hovered {
             painter.rect_filled(rect, RADIUS, palette.hover);
         }
-        let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 10.0 + self.indent + 8.0, rect.center().y), Vec2::splat(15.0));
-        let icon_color = if self.selected { palette.muted } else { palette.faint };
+        let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 32.0, rect.center().y), Vec2::splat(15.0));
+        let icon_color = if self.selected { if self.file.is_some() { palette.lilac } else { palette.accent } } else { palette.faint };
+        if let Some((count, collapsed)) = self.file {
+            let icon = if collapsed { Icon::Right } else { Icon::Down };
+            icon.paint(painter, Rect::from_center_size(rect.left_center() + vec2(11.0, 0.0), Vec2::splat(14.0)), icon_color);
+            if !hovered {
+                painter.text(action_rect.center(), egui::Align2::CENTER_CENTER, count, FontId::proportional(12.0), palette.faint);
+            }
+        }
         self.icon.paint(painter, icon_rect, icon_color);
         let text_left = icon_rect.right() + 9.0;
-        let text_right = if hovered || self.selected { action_rect.left() - 4.0 } else { rect.right() - 8.0 };
+        let text_right = action_rect.left() - 4.0;
         let galley = elided(ui, self.text, self.font, self.text_color, text_right - text_left);
+        let response = if self.file.is_none() && galley.elided { response.on_hover_text(self.text) } else { response };
         painter.galley(egui::pos2(text_left, rect.center().y - galley.size().y / 2.0), galley, self.text_color);
-        if hovered || self.selected {
+        if self.busy {
+            egui::Spinner::new().color(palette.accent).paint_at(ui, action_rect.shrink(5.0));
+        } else if self.enter {
+            let key = Rect::from_center_size(action_rect.left_center() + vec2(21.0, 0.0), vec2(41.0, 21.0));
+            let color = if action.hovered() { palette.accent_hover } else { palette.accent };
+            painter.rect(key, 5, color.gamma_multiply(0.08), Stroke::new(1.0, color.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+            painter.text(key.center(), egui::Align2::CENTER_CENTER, "Enter", medium(11.5), color);
+            self.action.0.paint(painter, Rect::from_center_size(action_rect.right_center() - vec2(12.0, 0.0), Vec2::splat(15.0)), color);
+        } else if hovered || (self.selected && self.file.is_none()) {
             paint_icon_button(ui, action_rect, &action, self.action.0, !action.hovered(), 0.0);
         }
-        (response, action.clicked())
+        (response, action.clicked(), fold.is_some_and(|r| r.clicked()))
     }
 }
 
 /// `text` on one line, cut with an ellipsis to fit `width`.
-fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+pub fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
     ui.painter().layout_job(job)
@@ -313,7 +335,7 @@ fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std:
 
 /// A bordered box grouping related rows.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let palette = palette(ui);
+    let palette = &DARK;
     Frame::new()
         .fill(palette.surface)
         .stroke(Stroke::new(1.0, palette.border))
@@ -326,11 +348,13 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// A small heading above a card.
-pub fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(14.0);
-    ui.label(RichText::new(title).font(medium(13.0)).color(palette(ui).muted));
-    ui.add_space(2.0);
+/// Heading and divider above a group of fields.
+pub fn section(ui: &mut Ui, icon: Icon, title: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 39.0), Sense::hover());
+    let painter = ui.painter();
+    icon.paint(painter, Rect::from_center_size(rect.left_center() + vec2(9.0, 0.0), Vec2::splat(17.0)), DARK.lilac);
+    let text = painter.text(rect.left_center() + vec2(26.0, 0.0), egui::Align2::LEFT_CENTER, title, medium(15.5), DARK.text);
+    painter.hline(text.right() + 14.0..=rect.right(), rect.center().y, Stroke::new(1.0, DARK.border));
 }
 
 /// Key/value rows, separated by lines, inside a card.
@@ -365,7 +389,7 @@ pub struct ValueLine {
 /// clicked.
 pub fn property_rows(ui: &mut Ui, items: &[Property]) -> Option<(usize, usize)> {
     const KEY_WIDTH: f32 = 140.0;
-    let palette = palette(ui);
+    let palette = &DARK;
     let mut clicked = None;
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -399,7 +423,7 @@ pub fn property_rows(ui: &mut Ui, items: &[Property]) -> Option<(usize, usize)> 
 
 /// Draws `line`; returns whether its source was clicked.
 fn value_line(ui: &mut Ui, line: &ValueLine) -> bool {
-    let palette = palette(ui);
+    let palette = &DARK;
     let source = line.source.as_ref().map(|source| ui.painter().layout_no_wrap(source.clone(), FontId::proportional(12.0), Color32::PLACEHOLDER));
     let gap = if source.is_some() { 12.0 } else { 0.0 };
     let width = (ui.available_width() - source.as_ref().map_or(0.0, |galley| galley.size().x) - gap).max(40.0);
@@ -425,34 +449,6 @@ fn value_line(ui: &mut Ui, line: &ValueLine) -> bool {
     clicked
 }
 
-/// A labelled row of a form card: the label on the left, `add`'s inputs on the right. Rows after
-/// the first are separated by a line.
-pub fn form_row<R>(ui: &mut Ui, first: bool, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    const KEY_WIDTH: f32 = 140.0;
-    let palette = palette(ui);
-    if !first {
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, palette.border));
-    }
-    ui.add_space(8.0);
-    let inner = ui
-        .horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.allocate_ui_with_layout(vec2(KEY_WIDTH, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_min_width(KEY_WIDTH);
-                ui.label(RichText::new(label).color(palette.muted));
-            });
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                add(ui)
-            })
-            .inner
-        })
-        .inner;
-    ui.add_space(8.0);
-    inner
-}
-
 /// A small line of text under an input.
 pub fn note(ui: &mut Ui, text: &str, color: Color32) {
     ui.add(Label::new(RichText::new(text).size(12.0).color(color)).wrap());
@@ -460,16 +456,20 @@ pub fn note(ui: &mut Ui, text: &str, color: Color32) {
 
 /// Buttons joined into one control, the one for `value` selected.
 pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    let palette = palette(ui);
+    let palette = &DARK;
     let mut changed = false;
     let galleys: Vec<_> =
         options.iter().map(|(_, label)| ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), Color32::PLACEHOLDER)).collect();
-    let widths: Vec<f32> = galleys.iter().map(|galley| galley.size().x + 24.0).collect();
-    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 4.0, CONTROL_HEIGHT), Sense::hover());
+    let cell = (ui.available_width() - 6.0) / options.len() as f32;
+    let widths: Vec<f32> = galleys.iter().map(|galley| galley.size().x + 32.0).collect();
+    let extra = (ui.available_width() - 6.0 - widths.iter().sum::<f32>()) / options.len() as f32;
+    let equal = widths.iter().all(|w| *w <= cell);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CONTROL_HEIGHT + 2.0), Sense::hover());
     ui.painter().rect(rect, RADIUS, palette.input, Stroke::new(1.0, palette.border), egui::StrokeKind::Inside);
-    let mut x = rect.left() + 2.0;
+    let mut x = rect.left() + 3.0;
     for (((option, label), galley), width) in options.iter().zip(galleys).zip(widths) {
-        let button = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(width, rect.height() - 4.0));
+        let width = if equal { cell } else { width + extra };
+        let button = Rect::from_min_size(egui::pos2(x, rect.top() + 3.0), vec2(width, rect.height() - 6.0));
         let response = ui.interact(button, ui.make_persistent_id(("segment", *label)), Sense::click());
         let selected = *value == *option;
         if selected {
@@ -478,7 +478,15 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
             ui.painter().rect_filled(button, RADIUS - 2, palette.hover);
         }
         let color = if selected { palette.text } else { palette.muted };
-        ui.painter().galley(button.center() - galley.size() / 2.0, galley, color);
+        let mut at = button.center() - galley.size() / 2.0;
+        if selected && width >= galley.size().x + 26.0 {
+            at.x += 10.0;
+            Icon::Check.paint(ui.painter(), Rect::from_center_size(egui::pos2(at.x - 13.0, button.center().y), Vec2::splat(14.0)), DARK.lilac);
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(button, RADIUS - 2, Stroke::new(1.0, DARK.lilac), egui::StrokeKind::Inside);
+        }
+        ui.painter().galley(at, galley, color);
         if response.clicked() && !selected {
             *value = *option;
             changed = true;
@@ -488,7 +496,14 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
-/// The frame of dialogs.
+/// Keep long dialogs reachable even at the minimum window height.
+pub fn dialog<T>(ctx: &egui::Context, id: egui::Id, width: f32, add: impl FnOnce(&mut Ui) -> T) -> egui::ModalResponse<T> {
+    egui::Modal::new(id).frame(dialog_frame(ctx)).show(ctx, |ui| {
+        ui.set_width(width);
+        egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 70.0).auto_shrink([false, true]).show(ui, add).inner
+    })
+}
+
 pub fn dialog_frame(ctx: &egui::Context) -> Frame {
     let style = ctx.style_of(ctx.theme());
     Frame::new()
@@ -503,7 +518,7 @@ pub fn dialog_frame(ctx: &egui::Context) -> Frame {
 pub fn dialog_title(ui: &mut Ui, title: &str) -> bool {
     let closed = ui
         .horizontal(|ui| {
-            ui.label(RichText::new(title).font(medium(17.0)).color(palette(ui).text));
+            ui.label(RichText::new(title).font(medium(17.0)).color(DARK.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| icon_button(ui, Icon::Close, "Close").clicked()).inner
         })
         .inner;
@@ -513,7 +528,7 @@ pub fn dialog_title(ui: &mut Ui, title: &str) -> bool {
 
 /// A labelled input with its description below.
 pub fn field(ui: &mut Ui, label: &str, description: &str, add: impl FnOnce(&mut Ui)) {
-    let palette = palette(ui);
+    let palette = &DARK;
     ui.label(RichText::new(label).font(medium(13.0)).color(palette.text));
     ui.add_space(-2.0);
     add(ui);
@@ -529,4 +544,168 @@ pub fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(6.0);
     let size = vec2(ui.available_width(), CONTROL_HEIGHT);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), add).inner
+}
+
+pub fn icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    icon.paint(ui.painter(), rect, color);
+}
+
+/// The two curves in the Horizon header. They only exist when a host is selected.
+pub fn horizon(ui: &Ui, rect: Rect, wave: &mut Option<egui::TextureHandle>) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0, BANNER);
+    let wave = wave.get_or_insert_with(|| ui.ctx().load_texture("horizon", ribbon(), egui::TextureOptions::LINEAR));
+    let width = (rect.width() * 0.60).min(480.0);
+    let dest = Rect::from_min_max(rect.right_top() - vec2(width, 0.0), rect.right_bottom());
+    painter.image(wave.id(), dest, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+    painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, DARK.border));
+}
+
+const BANNER: Color32 = Color32::from_rgb(27, 28, 46);
+
+/// Rasterize the two joined curves at double resolution once, on first selecting a host.
+/// Sampling by column keeps hairlines smooth at fractional window scales.
+fn ribbon() -> egui::ColorImage {
+    use egui::{epaint::CubicBezierShape, pos2};
+    let mut image = egui::ColorImage::filled([960, 164], BANNER);
+    for i in 0..27 {
+        let t = i as f32 / 26.0;
+        let opacity = 0.21 + 0.11 * (t * std::f32::consts::PI).sin();
+        let start = pos2(0.0, 85.0 - 35.0 * t);
+        let c1 = pos2(122.0, 57.0 - 81.0 * t);
+        let c2 = pos2(186.0, 171.0 - 82.0 * t);
+        let mid = pos2(324.0, 76.0 - 46.0 * t);
+        let c3 = pos2(457.0, 61.0 - 76.0 * t);
+        let end = pos2(552.0, 74.0 - 26.0 * t);
+        for points in [[start, c1, c2, mid], [mid, mid + (mid - c2), c3, end]] {
+            let curve = CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, Stroke::NONE);
+            let mut last = points[0] * 2.0;
+            for step in 1..=128 {
+                let next = curve.sample(step as f32 / 128.0) * 2.0;
+                for x in last.x.ceil() as usize..(next.x.ceil() as usize).min(image.width()) {
+                    let u = x as f32 / image.width() as f32;
+                    let color = DARK.lilac.lerp_to_gamma(DARK.accent, ((u - 0.47) * 2.3).clamp(0.0, 1.0));
+                    let alpha = opacity * ((u - 0.05) * 2.1).clamp(0.0, 1.0);
+                    let y = last.y + (next.y - last.y) * (x as f32 - last.x) / (next.x - last.x);
+                    for row in (y - 1.0) as usize..=((y + 1.5) as usize).min(image.height() - 1) {
+                        let coverage = (1.4 - (row as f32 - y).abs()).clamp(0.0, 1.0);
+                        let pixel = &mut image[(x, row)];
+                        *pixel = pixel.lerp_to_gamma(color, alpha * coverage);
+                    }
+                }
+                last = next;
+            }
+        }
+    }
+    image
+}
+
+/// Editable headings and comments keep the same text position on focus.
+pub fn inline_edit(ui: &mut Ui, edit: TextEdit<'_>) -> Response {
+    let response = ui.add(edit.frame(Frame::NONE).desired_width(f32::INFINITY));
+    if response.hovered() || response.has_focus() {
+        let color = if response.has_focus() { DARK.lilac } else { DARK.border };
+        ui.painter().rect_stroke(response.rect.expand(2.0), 4, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    }
+    response
+}
+
+pub fn disclosure(ui: &mut Ui, label: &str, detail: &str, open: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    if response.clicked() {
+        *open = !*open;
+    }
+    let painter = ui.painter();
+    painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0, DARK.border));
+    let color = if response.hovered() || response.has_focus() { DARK.lilac } else { DARK.text };
+    let arrow = if *open { Icon::Down } else { Icon::Right };
+    arrow.paint(painter, Rect::from_center_size(rect.left_center() + vec2(8.0, 0.0), Vec2::splat(15.0)), DARK.faint);
+    painter.text(rect.left_center() + vec2(24.0, 0.0), egui::Align2::LEFT_CENTER, label, medium(14.0), color);
+    painter.text(rect.right_center(), egui::Align2::RIGHT_CENTER, detail, FontId::proportional(12.0), DARK.faint);
+}
+
+/// Highlight without re-tokenising, normalising or hiding any editable characters.
+pub fn code_edit(ui: &mut Ui, id: &'static str, text: &mut String, hint: &str) {
+    let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = width;
+        let mut append = |text: &str, color| job.append(text, 0.0, egui::TextFormat::simple(FontId::monospace(13.5), color));
+        for line in text.as_str().split_inclusive('\n') {
+            let directive = line.trim_start();
+            if directive.starts_with('#') {
+                append(line, DARK.faint);
+            } else {
+                let key = directive.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(directive.len());
+                let (prefix, value) = line.split_at(line.len() - directive.len() + key);
+                append(prefix, DARK.lilac);
+                append(value, if matches!(value.trim(), "yes" | "no" | "none" | "auto") { DARK.accent } else { DARK.text });
+            }
+        }
+        ui.painter().layout_job(job)
+    };
+    let rows = text.lines().count().clamp(2, 12);
+    let edit = TextEdit::multiline(text).id_salt(id).desired_rows(rows).hint_text(hint);
+    text_edit(ui, edit.font(TextStyle::Monospace).layouter(&mut layout), None, ui.available_width());
+}
+
+pub fn source_link(ui: &mut Ui, line: usize) -> bool {
+    let label = ui.painter().layout_no_wrap(format!("Line {line}"), FontId::proportional(12.5), DARK.faint);
+    let (rect, response) = ui.allocate_exact_size(vec2(label.size().x + 17.0, 27.0), Sense::click());
+    let color = if response.hovered() || response.has_focus() { DARK.lilac } else { DARK.faint };
+    Icon::Open.paint(ui.painter(), Rect::from_center_size(rect.right_center() - vec2(6.0, 0.0), Vec2::splat(12.0)), color);
+    ui.painter().galley_with_override_text_color(rect.left_center() - vec2(0.0, label.size().y / 2.0), label, color);
+    response.on_hover_text("Open in your editor").clicked()
+}
+
+/// Page-wide messages share the toolbar with the source link. Their number
+/// and length never affect the size of the editor underneath.
+pub struct Alert {
+    pub message: String,
+    pub fatal: bool,
+}
+
+pub fn alerts(ui: &mut Ui, alerts: &[Alert]) {
+    let Some(first) = alerts.iter().find(|a| a.fatal).or_else(|| alerts.first()) else { return };
+    let color = if first.fatal { DARK.danger } else { DARK.warning };
+    let width = ui.available_width();
+    let extra = if alerts.len() > 1 { format!("+{}", alerts.len() - 1) } else { String::new() };
+    let count = ui.painter().layout_no_wrap(extra, medium(12.0), color);
+    let controls = 48.0 + if alerts.len() > 1 { count.size().x + 8.0 } else { 0.0 };
+    let compact = width < controls + 64.0;
+    let summary = if compact {
+        let label = if alerts.len() > 1 { format!("{} alerts", alerts.len()) } else if first.fatal { "Error".into() } else { "Warning".into() };
+        ui.painter().layout_no_wrap(label, FontId::proportional(12.5), color)
+    } else {
+        elided(ui, &first.message, FontId::proportional(12.5), color, width - controls)
+    };
+    let size = if !compact { controls + summary.size().x } else if width >= summary.size().x + 35.0 { summary.size().x + 35.0 } else { 28.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(size, 28.0), Sense::click());
+    let popup = egui::Popup::from_toggle_button_response(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(400.0);
+    let active = response.hovered() || response.has_focus() || popup.is_open();
+    let painter = ui.painter();
+    painter.rect_filled(rect, RADIUS, color.gamma_multiply(if active { 0.16 } else { 0.08 }));
+    Icon::Alert.paint(painter, Rect::from_center_size(rect.left_center() + vec2(14.0, 0.0), Vec2::splat(15.0)), color);
+    if size > 28.0 {
+        painter.galley(rect.left_center() + vec2(27.0, -summary.size().y / 2.0), summary, color);
+    }
+    if !compact {
+        if alerts.len() > 1 {
+            painter.galley(rect.right_center() - vec2(count.size().x + 21.0, count.size().y / 2.0), count, color);
+        }
+        Icon::Down.paint(painter, Rect::from_center_size(rect.right_center() - vec2(11.0, 0.0), Vec2::splat(12.0)), color);
+    }
+    if !popup.is_open() {
+        response.on_hover_text(&first.message);
+    }
+    popup.show(|ui| {
+        ui.set_width(400.0);
+        egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.6).show(ui, |ui| {
+            for alert in alerts {
+                note(ui, &alert.message, if alert.fatal { DARK.danger } else { DARK.warning });
+            }
+        });
+    });
 }

@@ -122,6 +122,47 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// KDBX write lock v1 (docs/kdbx-write-lock.md). Pass the canonical database path.
+/// The returned file must outlive the entire read/merge/replace transaction.
+/// The empty sidecar survives replacement and unlock so every writer locks the same file.
+pub(crate) fn lock_database(path: &Path) -> Result<File, String> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().ok_or("missing database file name")?);
+    name.push(".write-lock");
+    let sidecar = path.with_file_name(name);
+    let mut opts = File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let lock = || -> std::io::Result<File> {
+        let file = opts.open(&sidecar)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != 0 {
+            return Err(std::io::Error::other("expected an empty regular lock file"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(std::io::Error::other("a lock file cannot be a reparse point"));
+            }
+        }
+        lock_for(&file, std::time::Duration::from_secs(10))?;
+        Ok(file)
+    };
+    lock().map_err(|err| format!("cannot acquire {}: {err}", sidecar.display()))
+}
+
 pub(crate) fn lock_for(file: &File, timeout: std::time::Duration) -> std::io::Result<()> {
     // std maps this to flock(LOCK_EX | LOCK_NB) or an exclusive
     // LockFileEx range including byte zero. Keep that mapping interoperable.
@@ -206,6 +247,42 @@ fn swap(temp: &Path, path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_lock_uses_the_full_filename_and_survives_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Team 01.KDBX");
+        let sidecar = dir.path().join(".Team 01.KDBX.write-lock");
+        let unrelated = dir.path().join("Team 01.KDBX.lock");
+        write_private(&db, b"before").unwrap();
+        write_private(&unrelated, b"other protocol").unwrap();
+        let guard = lock_database(&db).unwrap();
+        let peer = File::options().read(true).write(true).open(&sidecar).unwrap();
+        assert!(matches!(peer.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        replace(&db, b"after", b"before").unwrap();
+        assert!(matches!(peer.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(guard);
+        peer.try_lock().unwrap();
+        assert_eq!(std::fs::metadata(sidecar).unwrap().len(), 0);
+        assert_eq!(read(&unrelated).unwrap(), b"other protocol");
+    }
+
+    #[test]
+    fn write_lock_leaves_unexpected_contents_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Team.kdbx");
+        let sidecar = dir.path().join(".Team.kdbx.write-lock");
+        write_private(&sidecar, b"existing data").unwrap();
+        assert!(lock_database(&db).is_err());
+        assert_eq!(read(&sidecar).unwrap(), b"existing data");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&sidecar).unwrap();
+            write_private(&db, b"").unwrap();
+            std::os::unix::fs::symlink(&db, &sidecar).unwrap();
+            assert!(lock_database(&db).is_err());
+        }
+    }
 
     #[test]
     fn replacement_preserves_external_changes_and_leaves_no_staging_files() {

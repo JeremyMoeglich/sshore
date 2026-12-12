@@ -16,7 +16,9 @@ pub enum Icon {
     Settings,
     Edit,
     Play,
+    Folder,
     FolderOpen,
+    Back,
     Eye,
     EyeOff,
     Close,
@@ -28,9 +30,17 @@ pub enum Icon {
     Trash,
     /// A rule: settings for hosts matching a pattern or condition.
     Split,
+    Right,
+    Down,
+    Terminal,
+    Open,
+    Key,
+    Network,
+    Route,
+    Info,
 }
 
-const COUNT: usize = 18;
+const COUNT: usize = Icon::Info as usize + 1;
 
 impl Icon {
     fn svg(self) -> &'static str {
@@ -42,6 +52,8 @@ impl Icon {
             Self::Settings => include_str!("../assets/icons/settings.svg"),
             Self::Edit => include_str!("../assets/icons/square-pen.svg"),
             Self::Play => include_str!("../assets/icons/play.svg"),
+            Self::Folder => r#"<path d="M2 7V5C2 4 3 3 4 3H9L12 6H20C21 6 22 7 22 8V18C22 19 21 20 20 20H4C3 20 2 19 2 18Z"/>"#,
+            Self::Back => r#"<path d="M20 12H4M11 5L4 12L11 19"/>"#,
             Self::FolderOpen => include_str!("../assets/icons/folder-open.svg"),
             Self::Eye => include_str!("../assets/icons/eye.svg"),
             Self::EyeOff => include_str!("../assets/icons/eye-off.svg"),
@@ -52,6 +64,16 @@ impl Icon {
             Self::Check => include_str!("../assets/icons/check.svg"),
             Self::Plus => include_str!("../assets/icons/plus.svg"),
             Self::Trash => include_str!("../assets/icons/trash-2.svg"),
+            Self::Right => r#"<path d="M9 6L15 12L9 18"/>"#,
+            Self::Down => r#"<path d="M6 9L12 15L18 9"/>"#,
+            Self::Terminal => r#"<path d="M4 5L11 12L4 19M13 18H20"/>"#,
+            Self::Open => r#"<path d="M6 18L18 6M7 6H18V17"/>"#,
+            Self::Key => r#"<circle cx="16" cy="8" r="5"/><path d="M12.5 11.5L3 21V17L10.5 9.5M7 17L9 19"/>"#,
+            Self::Network => {
+                r#"<rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8V12M5 16V12H19V16"/>"#
+            }
+            Self::Route => r#"<circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M9 6H18C22 6 22 12 18 12H6C2 12 2 18 6 18H15"/>"#,
+            Self::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11V16M12 7V7.1"/>"#,
             Self::Split => include_str!("../assets/icons/split.svg"),
         }
     }

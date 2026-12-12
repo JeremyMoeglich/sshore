@@ -1,28 +1,35 @@
 //! The window: the config files and their hosts in the sidebar, the selected one's details beside
 //! them. Drawn by egui on the CPU, so it starts without a GPU and looks the same everywhere.
 
+mod unlock;
+
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use egui::{Align, Align2, Frame, Id, Key, Layout, Margin, Modifiers, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2};
 use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 
 use sshore_core::effective::{self, Source};
+use sshore_core::handover::save::Inbox;
 use sshore_core::hosts::{Host, Hosts};
 use sshore_core::settings::Settings;
 use sshore_core::store::{self, Decrypted, Index, StoreConfig, StoreKey, StoredEntry};
-use sshore_core::{askpass, handover, keyring, launch};
+use sshore_core::keyring::{Lease, Retention};
+use sshore_core::{askpass, handover, launch};
 
 use crate::host_page::HostPage;
 use crate::icons::Icon;
 use crate::page::{Page, Then};
-use crate::store_dialog::{self, StoreDialog};
+use crate::store_dialog::{self, StoreDialog, UnlockChoice};
 use crate::theme::{self, Kind};
+use crate::sync;
 
 pub fn run() {
     let config = SoftwareBackendAppConfiguration::new()
         .inner_size(Some(vec2(960.0, 600.0)))
+        .min_inner_size(Some(vec2(704.0, 410.0)))
         .title(Some("sshore".into()))
         // Wayland: names the app for the compositor, which window activation requires.
         .app_id(Some("sshore".into()))
@@ -48,7 +55,7 @@ const KEYRING_CHECK: Duration = Duration::from_secs(30);
 const RELOAD_SPIN: Duration = Duration::from_millis(500);
 const RELOAD_NOTE: Duration = Duration::from_millis(2500);
 const RELOAD_FADE: Duration = Duration::from_millis(400);
-const SIDEBAR_WIDTH: f32 = 272.0;
+const SIDEBAR_WIDTH: f32 = 240.0;
 
 fn search_id() -> Id {
     Id::unique("search")
@@ -63,6 +70,7 @@ pub(crate) enum Selection {
 /// A sidebar row.
 struct Row {
     selection: Selection,
+    count: usize,
     /// A host's file and block header, to join the hosts one block names.
     block: Option<(usize, usize)>,
 }
@@ -75,19 +83,27 @@ pub(crate) enum Lock {
 }
 
 pub(crate) struct Unlocked {
-    pub key: StoreKey,
     pub decrypted: Decrypted,
-    /// Whether the key is in the system keyring, which then decides when this unlock expires.
-    pub remembered: bool,
+    pub lease: Lease,
+    /// Dropping or replacing the unlock revokes all outstanding return tickets.
+    inbox: Option<Box<Inbox>>,
+    _watch: Option<Box<store::StoreWatch>>,
+    refresh_after: Option<Instant>,
+    refreshing: bool,
 }
 
 /// Results of work done off the UI thread, applied at the next frame.
 pub(crate) enum Done {
-    Store { job: u64, config: StoreConfig, key: StoreKey, remembered: bool, opened: Result<Decrypted, String> },
-    HandedOver { alias: String, token: Result<handover::Token, String> },
+    Store { job: u64, config: StoreConfig, lease: Lease, opened: Result<Decrypted, String> },
+    Keyring(unlock::ResultOf),
+    HandedOver { generation: u64, alias: String, handoff: Result<askpass::Handoff, String> },
+    SaveReady,
+    StoreDirty,
+    Refreshed { job: u64, result: Result<Option<Decrypted>, String> },
     /// The editor renamed entries or saved a password.
-    StoreChanged(Result<(), String>),
+    StoreChanged(Result<Decrypted, String>),
     Dialog(store_dialog::Done),
+    Sync(sync::Done),
 }
 
 /// Runs blocking work (ssh, KeePass, file choosers) on its own thread.
@@ -98,20 +114,31 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn spawn(&self, work: impl FnOnce() -> Done + Send + 'static) {
+    pub(crate) fn spawn(&self, work: impl FnOnce() -> Done + Send + 'static) -> std::thread::JoinHandle<()> {
         let Self { done, ctx } = self.clone();
         std::thread::spawn(move || {
             // fails once the window is gone, which drops the result (and any handover file)
             if done.send(work()).is_ok() {
                 ctx.request_repaint();
             }
-        });
+        })
     }
+}
+
+/// A write belongs to the unlock that started it, even if the user locks or relinks meanwhile.
+struct StoreWrite {
+    job: u64,
+    database: PathBuf,
+    alias: String,
+    password: bool,
+    draft: Option<(String, Arc<String>)>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 enum Dialog {
     Settings(SettingsDialog),
     Store(StoreDialog),
+    Sync(Box<sync::Dialog>),
     /// The page has changes; then what was asked for.
     Unsaved(Then),
 }
@@ -119,19 +146,23 @@ enum Dialog {
 struct SettingsDialog {
     terminal: String,
     editor: String,
-    hours: String,
+    retention: UnlockChoice,
 }
 
 pub(crate) struct Sshore {
     hosts: Hosts,
+    pub(crate) sync: sync::Manager,
     pub(crate) settings: Settings,
     pub(crate) lock: Lock,
     /// The database open whose result counts; a lock or a newer open supersedes it.
     lock_job: u64,
+    writing: Option<StoreWrite>,
+    saved: Option<(String, Instant)>,
     jobs: u64,
     pub(crate) worker: Worker,
     done: mpsc::Receiver<Done>,
     next_keyring_check: Instant,
+    keyring: unlock::Keyring,
     /// Passwords handed to connections that may not have started yet; dropped with the app.
     handovers: Vec<handover::Token>,
     /// The store index: which hosts have a saved password while the database is locked.
@@ -142,6 +173,10 @@ pub(crate) struct Sshore {
     /// The selected host or file, or a new host.
     pub(crate) page: Option<Page>,
     search: String,
+    wave: Option<egui::TextureHandle>,
+    folded: HashSet<PathBuf>,
+    /// Searching opens all matching groups without disturbing the unfiltered list.
+    search_folded: HashSet<PathBuf>,
     /// The last reload by hand: when, in which frame, and what changed.
     reloaded: Option<(Instant, u64, String)>,
     dialog: Option<Dialog>,
@@ -158,26 +193,31 @@ impl Sshore {
         let settings = Settings::load();
         let mut this = Self {
             hosts: Hosts::load(),
+            sync: sync::Manager::default(),
             index: settings.store.as_ref().and_then(Index::load),
             settings,
             lock: Lock::Locked,
             lock_job: 0,
+            writing: None,
+            saved: None,
             jobs: 0,
             worker: Worker { done: sender, ctx },
             done,
             next_keyring_check: Instant::now() + KEYRING_CHECK,
+            keyring: unlock::Keyring::default(),
             handovers: Vec::new(),
             selected: None,
             reveal: false,
             page: None,
             search: String::new(),
+            wave: None,
+            folded: HashSet::new(),
+            search_folded: HashSet::new(),
             reloaded: None,
             dialog: None,
             errors: Vec::new(),
         };
-        if let Some(key) = this.settings.store.as_ref().and_then(|config| keyring::load(&config.database)) {
-            this.open_store(key, true);
-        }
+        this.check_keyring();
         this
     }
 
@@ -196,31 +236,96 @@ impl Sshore {
 
     fn apply(&mut self, done: Done) {
         match done {
-            Done::Store { job, config, key, remembered, opened } if job == self.lock_job => match opened {
+            Done::Sync(sync::Done::Picked(id, path)) => {
+                if let Some(Dialog::Sync(dialog)) = &mut self.dialog {
+                    dialog.picked(id, path);
+                }
+            }
+            Done::Sync(sync::Done::Finished(result)) => self.finish_sync(*result),
+            Done::Keyring(result) => self.keyring_result(result),
+            Done::Store { job, config, lease, opened } if job == self.lock_job => match opened {
                 Ok(decrypted) => {
                     Index::write(&config, &decrypted.contents);
                     self.index = Index::load(&config);
-                    self.lock = Lock::Unlocked(Unlocked { key, decrypted, remembered });
+                    self.install_store(decrypted, lease);
                 }
-                Err(_) => {
-                    // the kept key no longer opens the database, e.g. after a password change
-                    keyring::remove(&config.database);
-                    self.lock = Lock::Locked;
+                Err(err) => {
+                    self.drop_unlock();
+                    self.keyring.suspended = true;
+                    self.error(format!("Could not unlock KeePass with the saved key. {err}"));
                 }
             },
             Done::Store { .. } => {}
-            Done::StoreChanged(result) => {
-                if let Err(err) = result {
-                    self.error(err);
+            Done::StoreDirty => self.reopen_store(),
+            Done::Refreshed { job, result } => {
+                if job != self.lock_job {
+                    return;
                 }
-                self.reopen_store();
+                let Lock::Unlocked(unlocked) = &mut self.lock else { return };
+                unlocked.refreshing = false;
+                match result {
+                    Ok(Some(updated)) => self.adopt_store(updated),
+                    Ok(None) => {}
+                    Err(err) if unlocked.refresh_after.is_none() => {
+                        // Do not keep supplying stale credentials after a rekey or replacement.
+                        self.drop_unlock();
+                        self.error(format!("KeePass locked after a change on disk. {err}"));
+                    }
+                    Err(_) => {} // A later filesystem event already queued another read.
+                }
             }
-            Done::HandedOver { alias, token } => {
-                let token = token.inspect_err(|err| self.error(format!("Saved passwords not passed on: {err}"))).ok();
-                match launch::open_in_terminal(&alias, token.as_ref(), &self.settings) {
+            Done::StoreChanged(result) => {
+                let Some(write) = self.writing.take() else { return };
+                match result {
+                    Ok(decrypted) => {
+                        // A group change can use the same verified database. Never unlock
+                        // again or replace a newer session when a late result arrives.
+                        if let Some(config) = &self.settings.store
+                            && config.database == write.database
+                            && (self.lock_job == write.job || matches!(self.lock, Lock::Locked))
+                        {
+                            self.adopt_store(decrypted);
+                        }
+                        let what = if write.password { "Password saved" } else { "KeePass updated" };
+                        self.saved = Some((format!("{what} for {}", write.alias), Instant::now()));
+                    }
+                    Err(err) => {
+                        let what = if write.password { "Could not confirm password save" } else { "Could not confirm KeePass rename" };
+                        self.error(format!("{what} for {}: {err}", write.alias));
+                        if self.lock_job == write.job {
+                            if let Some((user, draft)) = write.draft
+                                && let Some(Page::Host(host)) = &mut self.page
+                                && matches!(self.lock, Lock::Unlocked(_))
+                            {
+                                host.restore_password(&write.alias, &user, Arc::unwrap_or_clone(draft));
+                            }
+                            self.reopen_store();
+                        }
+                    }
+                }
+                self.accept_save();
+            }
+            Done::SaveReady => self.accept_save(),
+            Done::HandedOver { generation, alias, handoff } => {
+                // A lock or expiry while the terminal was being prepared
+                // revokes unclaimed passwords and return tickets.
+                let current = generation == self.keyring.generation && matches!(&self.lock, Lock::Unlocked(u) if !u.lease.expired());
+                let handoff = if current {
+                    handoff.inspect_err(|err| self.error(format!("Saved passwords not passed on: {err}"))).ok()
+                } else {
+                    None
+                };
+                match launch::open_in_terminal(&alias, handoff.as_ref().map(|h| &h.token), &self.settings) {
                     Ok(()) => {
                         self.handovers.retain(handover::Token::pending);
-                        self.handovers.extend(token);
+                        if let Some(handoff) = handoff {
+                            self.handovers.push(handoff.token);
+                            if let Lock::Unlocked(unlocked) = &mut self.lock
+                                && let Some(inbox) = &mut unlocked.inbox
+                            {
+                                inbox.register(handoff.permits);
+                            }
+                        }
                     }
                     Err(err) => self.error(err),
                 }
@@ -240,31 +345,47 @@ impl Sshore {
     /// the database in the terminal and keep the key there): locks when the kept key expired or
     /// was removed, and unlocks when a key appeared.
     fn sync_keyring(&mut self) {
-        let Some(config) = self.settings.store.clone() else { return };
-        match &self.lock {
-            Lock::Unlocked(Unlocked { remembered: true, .. }) => {
-                if keyring::load(&config.database).is_none() {
-                    self.lock = Lock::Locked;
-                }
-            }
-            Lock::Locked => {
-                if let Some(key) = keyring::load(&config.database) {
-                    self.open_store(key, true);
-                }
-            }
-            Lock::Unlocked(_) | Lock::Unlocking => {}
+        if let Lock::Unlocked(unlocked) = &mut self.lock
+            && unlocked.inbox.as_mut().is_some_and(|inbox| inbox.expire())
+        {
+            unlocked.inbox = None;
         }
-        // a connection saved a password, or someone changed the database: re-read it
-        let index = Index::load(&config);
-        if index != self.index {
-            self.index = index;
-            self.reopen_store();
+        let Some(config) = self.settings.store.clone() else { return };
+        self.check_keyring();
+        // A periodic check also covers filesystems that miss watch events.
+        self.index = Index::load(&config);
+        self.reopen_store();
+    }
+
+    fn install_store(&mut self, decrypted: Decrypted, lease: Lease) {
+        let Worker { done, ctx } = self.worker.clone();
+        let watch = decrypted.watch(move || {
+            if done.send(Done::StoreDirty).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.lock = Lock::Unlocked(Unlocked {
+            decrypted, lease, inbox: None, _watch: watch.map(Box::new),
+            // Catch a replacement between reading the database and installing the watch.
+            refresh_after: Some(Instant::now()), refreshing: false,
+        });
+    }
+
+    /// Keep the watch and outstanding return tickets across content updates.
+    fn adopt_store(&mut self, decrypted: Decrypted) {
+        let Some(config) = &self.settings.store else { return };
+        Index::write(config, &decrypted.contents);
+        self.index = Index::load(config);
+        if let Lock::Unlocked(unlocked) = &mut self.lock {
+            if let Some(Page::Host(host)) = &mut self.page {
+                host.store_changed(config, &unlocked.decrypted, &decrypted);
+            }
+            unlocked.decrypted = decrypted;
         }
     }
 
-    /// Opens the linked database with `key` in the background. Used for the key kept in the
-    /// keyring (`remembered`) at start, and to re-read the database on reload.
-    fn open_store(&mut self, key: StoreKey, remembered: bool) {
+    /// Open with a key from the keyring on startup or after a terminal unlock.
+    fn open_store(&mut self, key: StoreKey, lease: Lease) {
         let Some(config) = self.settings.store.clone() else { return };
         if !matches!(self.lock, Lock::Unlocked(_)) {
             self.lock = Lock::Unlocking;
@@ -273,59 +394,82 @@ impl Sshore {
         self.lock_job = job;
         self.worker.spawn(move || {
             let opened = Decrypted::open(&config.database, &key);
-            Done::Store { job, config, key, remembered, opened }
+            Done::Store { job, config, lease, opened }
         });
     }
 
-    /// Re-reads the database while unlocked, after it may have changed.
+    pub(crate) fn writing_host(&self) -> Option<&str> {
+        self.writing.as_ref().map(|write| write.alias.as_str())
+    }
+
+    pub(crate) fn write_store(&mut self, config: StoreConfig, decrypted: Decrypted, old: Option<String>, alias: String, user: String, password: String) {
+        let host = alias.clone();
+        let password = Arc::new(password);
+        let draft = (!password.is_empty()).then(|| (user.clone(), password.clone()));
+        self.start_write(config.database.clone(), alias, draft.is_some(), draft, move || {
+            let change = (!password.is_empty()).then_some((user.as_str(), password.as_str()));
+            decrypted.save_host(&config, old.as_deref(), &host, change)
+        });
+    }
+
+    fn accept_save(&mut self) {
+        if self.writing.is_some() {
+            return;
+        }
+        let (Lock::Unlocked(unlocked), Some(config)) = (&mut self.lock, &self.settings.store) else { return };
+        let Some(inbox) = &mut unlocked.inbox else { return };
+        if unlocked.lease.expired() {
+            self.drop_unlock();
+            return;
+        }
+        let Some(save) = inbox.take(config) else { return };
+        let db = unlocked.decrypted.clone();
+        self.start_write(config.database.clone(), save.alias().to_owned(), true, None, move || save.write(&db));
+    }
+
+    fn start_write(
+        &mut self, database: PathBuf, alias: String, password: bool, draft: Option<(String, Arc<String>)>,
+        work: impl FnOnce() -> Result<Decrypted, String> + Send + 'static,
+    ) {
+        if let Lock::Unlocked(unlocked) = &mut self.lock {
+            // The new job supersedes any refresh in flight.
+            unlocked.refreshing = false;
+            unlocked.refresh_after = Some(Instant::now());
+        }
+        let job = self.next_job();
+        self.lock_job = job;
+        self.saved = None;
+        let thread = self.worker.spawn(move || Done::StoreChanged(work()));
+        self.writing = Some(StoreWrite { job, database, alias, password, draft, thread });
+    }
+
+    /// Coalesce bursts from editors that write in place or replace via rename.
     fn reopen_store(&mut self) {
-        if let Lock::Unlocked(unlocked) = &self.lock {
-            let (key, remembered) = (unlocked.key.clone(), unlocked.remembered);
-            self.open_store(key, remembered);
+        if let Lock::Unlocked(unlocked) = &mut self.lock {
+            unlocked.refresh_after = Some(Instant::now() + Duration::from_millis(100));
         }
     }
 
-    /// Records a successful interactive unlock, linking `config` if it changed.
-    pub(crate) fn finish_unlock(&mut self, config: StoreConfig, key: StoreKey, decrypted: Decrypted) -> Result<(), String> {
-        self.link(config)?;
-        let config = self.settings.store.as_ref().expect("just linked");
-        let hours = u64::from(self.settings.remember_hours);
-        let remembered = hours > 0 && keyring::store(&config.database, &key, hours * 3600).is_ok();
-        Index::write(config, &decrypted.contents);
-        self.index = Index::load(config);
-        self.lock_job = self.next_job();
-        self.lock = Lock::Unlocked(Unlocked { key, decrypted, remembered });
-        Ok(())
+    fn refresh_store(&mut self, ctx: &egui::Context) {
+        let (Lock::Unlocked(unlocked), Some(config)) = (&mut self.lock, &self.settings.store) else { return };
+        if self.writing.is_some() || unlocked.refreshing {
+            return;
+        }
+        let Some(at) = unlocked.refresh_after else { return };
+        if at > Instant::now() {
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            return;
+        }
+        unlocked.refresh_after = None;
+        unlocked.refreshing = true;
+        let job = self.lock_job;
+        let db = unlocked.decrypted.clone();
+        let path = config.database.clone();
+        self.worker.spawn(move || Done::Refreshed { job, result: db.refresh(&path) });
     }
 
-    /// Links `config` as the store, forgetting the key kept for a previously linked database.
-    pub(crate) fn link(&mut self, config: StoreConfig) -> Result<(), String> {
-        if self.settings.store.as_ref() == Some(&config) {
-            return Ok(());
-        }
-        let previous = self.settings.store.replace(config);
-        if let Some(previous) = &previous
-            && Some(&previous.database) != self.settings.store.as_ref().map(|config| &config.database)
-        {
-            keyring::remove(&previous.database);
-        }
-        self.settings.save().map_err(|err| format!("could not save settings: {err}"))
-    }
-
-    pub(crate) fn lock(&mut self) {
-        if let Some(config) = &self.settings.store {
-            keyring::remove(&config.database);
-        }
-        self.lock_job = self.next_job();
-        self.lock = Lock::Locked;
-    }
-
-    pub(crate) fn unlink(&mut self) -> Result<(), String> {
-        self.lock();
-        self.settings.store = None;
-        self.index = None;
-        Index::remove();
-        self.settings.save().map_err(|err| format!("could not save settings: {err}"))
+    fn is_folded(&self, path: &Path) -> bool {
+        if self.search.trim().is_empty() { self.folded.contains(path) } else { self.search_folded.contains(path) }
     }
 
     /// Sidebar rows matching the search: each file in the order ssh reads them, with its hosts. A
@@ -340,9 +484,12 @@ impl Sshore {
             if !file_matches && hosts.is_empty() {
                 continue;
             }
-            rows.push(Row { selection: Selection::File(file.path().to_path_buf()), block: None });
+            rows.push(Row { selection: Selection::File(file.path().to_path_buf()), block: None, count: hosts.len() });
+            if self.is_folded(file.path()) {
+                continue;
+            }
             for host in hosts {
-                rows.push(Row { selection: Selection::Host(host.alias().to_string()), block: Some((index, host.block().header())) });
+                rows.push(Row { selection: Selection::Host(host.alias().to_string()), block: Some((index, host.block().header())), count: 0 });
             }
         }
         rows
@@ -376,6 +523,13 @@ impl Sshore {
                 self.page = None;
             }
         }
+        if let Selection::Host(alias) = &selection
+            && let Some(host) = self.hosts.find(alias)
+        {
+            let path = self.hosts.files()[host.file()].path();
+            self.folded.remove(path);
+            self.search_folded.remove(path);
+        }
         self.selected = Some(selection);
     }
 
@@ -397,61 +551,86 @@ impl Sshore {
         }
     }
 
-    /// Arrow keys and Enter. In the search field, Down enters the list and Enter connects when
-    /// exactly one host matches; in the list, Up on the first entry returns to the search field.
+    /// The host that Enter would launch now, shared by the shortcut and its sidebar hint.
+    fn enter_target(&self, ctx: &egui::Context, rows: &[Row]) -> Option<usize> {
+        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) {
+            return None;
+        }
+        let mut hosts = rows.iter().enumerate().filter(|(_, row)| matches!(row.selection, Selection::Host(_)));
+        if ctx.memory(|memory| memory.has_focus(search_id())) {
+            let (index, _) = hosts.next()?;
+            hosts.next().is_none().then_some(index)
+        } else if !ctx.egui_wants_keyboard_input() {
+            hosts.find(|(_, row)| Some(&row.selection) == self.selected.as_ref()).map(|(index, _)| index)
+        } else {
+            None
+        }
+    }
+
+    /// Down enters the list. Up on the first entry returns to the search field.
     fn navigate(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some()
+            || !ctx.input(|input| [Key::ArrowUp, Key::ArrowDown, Key::Enter].iter().any(|&key| input.key_pressed(key)))
+            || egui::Popup::is_any_open(ctx)
+        {
             return;
         }
         let pressed = |key| ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key));
-        let entries: Vec<Selection> = self.visible_rows().into_iter().map(|row| row.selection).collect();
-        if ctx.memory(|memory| memory.has_focus(search_id())) {
-            if pressed(Key::ArrowDown)
-                && let Some(first) = entries.first()
-            {
-                self.select(first.clone());
-                ctx.memory_mut(|memory| memory.surrender_focus(search_id()));
-            } else if pressed(Key::Enter) {
-                let mut hosts = entries.iter().filter_map(|entry| match entry {
-                    Selection::Host(alias) => Some(alias),
-                    _ => None,
-                });
-                if let (Some(alias), None) = (hosts.next(), hosts.next()) {
-                    self.connect(&alias.clone());
+        let rows = self.visible_rows();
+        let searching = ctx.memory(|memory| memory.has_focus(search_id()));
+        if !searching && ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let current = self.selected.as_ref().and_then(|selected| rows.iter().position(|row| &row.selection == selected));
+        if !searching && pressed(Key::ArrowUp) {
+            match current {
+                Some(0) | None => ctx.memory_mut(|memory| memory.request_focus(search_id())),
+                Some(index) => self.select(rows[index - 1].selection.clone()),
+            }
+        } else if pressed(Key::ArrowDown) {
+            let next = if searching { 0 } else { current.map_or(0, |index| index + 1) };
+            if let Some(row) = rows.get(next) {
+                self.select(row.selection.clone());
+                if searching {
+                    ctx.memory_mut(|memory| memory.surrender_focus(search_id()));
                 }
             }
-        } else if !ctx.egui_wants_keyboard_input() {
-            let current = self.selected.as_ref().and_then(|selected| entries.iter().position(|entry| entry == selected));
-            if pressed(Key::ArrowUp) {
-                match current {
-                    Some(0) | None => ctx.memory_mut(|memory| memory.request_focus(search_id())),
-                    Some(index) => self.select(entries[index - 1].clone()),
-                }
-            } else if pressed(Key::ArrowDown) {
-                let next = current.map_or(0, |index| index + 1);
-                if let Some(entry) = entries.get(next) {
-                    self.select(entry.clone());
-                }
-            } else if pressed(Key::Enter)
-                && let Some(Selection::Host(alias)) = current.map(|index| &entries[index])
-            {
-                self.connect(&alias.clone());
-            }
+        } else if pressed(Key::Enter)
+            && let Some(index) = self.enter_target(ctx, &rows)
+            && let Selection::Host(alias) = &rows[index].selection
+        {
+            self.connect(alias);
         }
     }
 
     /// Opens a terminal connecting to `alias`. While unlocked, hands the connection the saved
     /// passwords it needs first, so it does not have to open the database itself.
     fn connect(&mut self, alias: &str) {
-        let (Lock::Unlocked(unlocked), Some(config)) = (&self.lock, self.settings.store.clone()) else {
+        if self.writing_host() == Some(alias) {
+            return;
+        }
+        let (Lock::Unlocked(unlocked), Some(config)) = (&mut self.lock, self.settings.store.clone()) else {
             if let Err(err) = launch::open_in_terminal(alias, None, &self.settings) {
                 self.error(err);
             }
             return;
         };
-        let database = unlocked.decrypted.database.clone();
+        if unlocked.decrypted.read_only().is_none() && unlocked.inbox.is_none() {
+            let Worker { done, ctx } = self.worker.clone();
+            // The one-way handoff and terminal unlock still work if watching fails.
+            unlocked.inbox = Inbox::new(move || {
+                if done.send(Done::SaveReady).is_ok() {
+                    ctx.request_repaint();
+                }
+            })
+            .ok()
+            .map(Box::new);
+        }
+        let inbox = unlocked.inbox.as_ref().map(|inbox| inbox.address());
+        let database = unlocked.decrypted.database().clone();
         let alias = alias.to_string();
-        self.worker.spawn(move || Done::HandedOver { token: askpass::hand_over(&alias, &database, &config), alias });
+        let generation = self.keyring.generation;
+        self.worker.spawn(move || Done::HandedOver { generation, handoff: askpass::hand_over(&alias, &database, &config, inbox), alias });
     }
 
     /// Starts a new host in the selected file, or the selected host's, else `~/.ssh/config`.
@@ -519,7 +698,9 @@ impl Sshore {
     /// Re-reads the ssh config (and the store's state), keeping the selection where it still
     /// exists. A page with changes stays as it is: saving it checks its files did not change.
     pub(crate) fn reload_quietly(&mut self) {
-        self.hosts = Hosts::load();
+        let fresh = Hosts::load();
+        self.sync.changed(&self.hosts, &fresh);
+        self.hosts = fresh;
         // otherwise shown only while nothing is selected
         for err in self.hosts.errors() {
             if !self.errors.contains(err) {
@@ -552,44 +733,50 @@ impl Sshore {
         files(&fresh) != files(&self.hosts)
     }
 
-    fn open_settings(&mut self) {
+    pub(crate) fn updating_keyring(&self) -> bool {
+        self.keyring.busy()
+    }
+
+    pub(crate) fn show_store(&mut self) {
+        self.dialog = Some(Dialog::Store(StoreDialog::new(self)));
+    }
+
+    pub(crate) fn open_settings(&mut self) {
         self.dialog = Some(Dialog::Settings(SettingsDialog {
             terminal: self.settings.terminal.clone(),
             editor: self.settings.editor.clone(),
-            hours: self.settings.remember_hours.to_string(),
+            retention: UnlockChoice::new(self.settings.keepass_unlock),
         }));
     }
 
     /// Shows the settings dialog; false once it closed.
     fn settings_dialog(&mut self, dialog: &mut SettingsDialog, ctx: &egui::Context) -> bool {
         let modal = egui::Modal::new(Id::unique("settings")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(480.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().scroll.fade.strength = 0.0;
             if theme::dialog_title(ui, "Settings") {
                 return Some(false);
             }
-            let mut enter = false;
-            theme::field(ui, "Terminal", "Command that opens a terminal; {cmd} is replaced by the ssh command. Empty: detect automatically.", |ui| {
-                enter |= submitted(&theme::text_input(ui, &mut dialog.terminal, "Automatic", None, ui.available_width()));
-            });
-            theme::field(
-                ui,
-                "Editor",
-                "Command that edits a config file; {file} is replaced by its path and {line} by the line to show, as in code --goto {file}:{line}. \
-                 Empty: the system's default application.",
-                |ui| {
-                    enter |= submitted(&theme::text_input(ui, &mut dialog.editor, "System default", None, ui.available_width()));
-                },
-            );
-            if keyring::SUPPORTED {
+            let enter = egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 172.0).show(ui, |ui| {
+                let mut enter = false;
+                theme::field(ui, "Terminal", "Command that opens a terminal; {cmd} is replaced by the ssh command. Empty: detect automatically.", |ui| {
+                    enter |= submitted(&theme::text_input(ui, &mut dialog.terminal, "Automatic", None, ui.available_width()));
+                });
                 theme::field(
                     ui,
-                    "Keep KeePass unlocked (hours)",
-                    "How long the database key stays in the kernel keyring after unlocking, so sshore after a restart and `sshore connect` in a shell unlock without asking. 0: not kept. Connections started from unlocked sshore get their passwords from it either way.",
-                    |ui| enter |= submitted(&theme::text_input(ui, &mut dialog.hours, "", None, 80.0)),
+                    "Editor",
+                    "Command that edits a config file; {file} is replaced by its path and {line} by the line to show, as in code --goto {file}:{line}. \
+                     Empty: the system's default application.",
+                    |ui| {
+                        enter |= submitted(&theme::text_input(ui, &mut dialog.editor, "System default", None, ui.available_width()));
+                    },
                 );
-            }
+                enter |= dialog.retention.show(ui);
+                enter
+            }).inner;
             let (save, cancel) = theme::footer(ui, |ui| {
-                let save = theme::button(ui, Kind::Primary, None, "Save").clicked();
+                let save = theme::button_enabled(ui, dialog.retention.value().is_some(), Kind::Primary, None, "Save").clicked();
                 (save, theme::button(ui, Kind::Secondary, None, "Cancel").clicked())
             });
             if cancel {
@@ -600,29 +787,36 @@ impl Sshore {
         });
         match modal.inner {
             Some(true) => {
-                let Ok(hours) = dialog.hours.trim().parse::<u32>() else {
-                    self.error("Hours must be a whole number.");
-                    return true;
+                let Some(mode) = dialog.retention.value() else { return true };
+                let settings = Settings {
+                    terminal: dialog.terminal.trim().to_owned(),
+                    editor: dialog.editor.trim().to_owned(),
+                    keepass_unlock: mode,
+                    ..self.settings.clone()
                 };
-                self.settings.terminal = dialog.terminal.trim().to_string();
-                self.settings.editor = dialog.editor.trim().to_string();
-                self.settings.remember_hours = hours;
-                match self.settings.save() {
-                    Ok(()) => false,
-                    Err(err) => {
-                        self.error(format!("Could not save settings: {err}"));
-                        true
-                    }
+                if let Err(err) = self.configure(settings, None) {
+                    self.error(err);
+                    return true;
                 }
+                false
             }
             Some(false) => false,
             None => !modal.should_close(),
         }
     }
 
+    pub(crate) fn can_open_sync(&self) -> bool {
+        self.dialog.is_none() && !self.page.as_ref().is_some_and(Page::changed)
+    }
+
+    pub(crate) fn show_sync(&mut self, dialog: sync::Dialog) {
+        self.dialog = Some(Dialog::Sync(Box::new(dialog)));
+    }
+
     fn show_dialog(&mut self, ctx: &egui::Context) {
         let open = match self.dialog.take() {
             None => return,
+            Some(Dialog::Sync(mut dialog)) => dialog.show(self, ctx).then_some(Dialog::Sync(dialog)),
             Some(Dialog::Settings(mut dialog)) => self.settings_dialog(&mut dialog, ctx).then_some(Dialog::Settings(dialog)),
             Some(Dialog::Store(mut dialog)) => dialog.show(self, ctx).then_some(Dialog::Store(dialog)),
             Some(Dialog::Unsaved(then)) => self.unsaved_dialog(&then, ctx).then_some(Dialog::Unsaved(then)),
@@ -637,12 +831,11 @@ impl Sshore {
     fn unsaved_dialog(&mut self, then: &Then, ctx: &egui::Context) -> bool {
         let Some(page) = &self.page else { return false };
         let (title, can_save) = (page.title(), page.can_save());
-        let modal = egui::Modal::new(Id::unique("unsaved")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
-            ui.set_width(400.0);
+        let modal = theme::dialog(ctx, Id::unique("unsaved"), 400.0, |ui| {
             if theme::dialog_title(ui, "Unsaved changes") {
                 return Some(None);
             }
-            let palette = theme::palette(ui);
+            let palette = &theme::DARK;
             ui.label(RichText::new(format!("{title} has changes that are not saved yet.")).color(palette.text));
             if !can_save {
                 theme::note(ui, "They cannot be saved as they are: they have problems marked in red.", palette.warning);
@@ -674,14 +867,42 @@ impl Sshore {
         }
     }
 
-    fn show_errors(&mut self, ctx: &egui::Context) {
-        if self.errors.is_empty() {
+    fn notifications(&mut self, ctx: &egui::Context) {
+        if let Some((_, at)) = &self.saved {
+            let remaining = Duration::from_secs(2).saturating_sub(at.elapsed());
+            if remaining.is_zero() {
+                self.saved = None;
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+        // The KeePass dialog shows its own keyring warning inline.
+        let show_keyring = self.keyring.warning.is_some() && self.dialog.is_none();
+        if self.errors.is_empty() && !show_keyring && self.writing.is_none() && self.saved.is_none() {
             return;
         }
-        egui::Area::new(Id::unique("errors")).anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0)).order(egui::Order::Tooltip).show(ctx, |ui| {
-            let palette = theme::palette(ui);
+        egui::Area::new(Id::unique("notifications")).anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0)).order(egui::Order::Tooltip).show(ctx, |ui| {
+            let palette = &theme::DARK;
+            let status = self.writing.as_ref().map(|write| {
+                let what = if write.password { "Saving password for" } else { "Updating KeePass for" };
+                format!("{what} {}…", write.alias)
+            });
+            if let Some(text) = status.as_ref().or_else(|| self.saved.as_ref().map(|(text, _)| text)) {
+                theme::dialog_frame(ui.ctx()).inner_margin(Margin::symmetric(14, 11)).corner_radius(8).show(ui, |ui| {
+                    let label = theme::elided(ui, text, theme::medium(13.5), palette.text, 320.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(26.0 + label.size().x, 20.0), Sense::hover());
+                    let icon = Rect::from_center_size(rect.left_center() + vec2(8.0, 0.0), vec2(16.0, 16.0));
+                    if self.writing.is_some() {
+                        egui::Spinner::new().color(palette.accent).paint_at(ui, icon);
+                    } else {
+                        Icon::Check.paint(ui.painter(), icon, palette.accent);
+                    }
+                    ui.painter().galley(rect.left_center() + vec2(26.0, -label.size().y / 2.0), label, palette.text);
+                });
+            }
             let mut dismissed = None;
-            for (index, error) in self.errors.iter().enumerate() {
+            let warning = self.keyring.warning.as_ref().filter(|_| show_keyring);
+            for (index, error) in self.errors.iter().chain(warning).enumerate() {
                 theme::dialog_frame(ui.ctx()).inner_margin(Margin::same(12)).corner_radius(8).show(ui, |ui| {
                     ui.set_width(340.0);
                     ui.horizontal_top(|ui| {
@@ -700,7 +921,11 @@ impl Sshore {
                 ui.add_space(8.0);
             }
             if let Some(index) = dismissed {
-                self.errors.remove(index);
+                if index == self.errors.len() {
+                    self.keyring.warning = None;
+                } else {
+                    self.errors.remove(index);
+                }
             }
         });
     }
@@ -708,75 +933,107 @@ impl Sshore {
     /// The bar across the top: the search field above the sidebar, then what is selected, what
     /// can be done with it, and the app's own buttons.
     fn header(&mut self, ui: &mut Ui) {
-        let palette = theme::palette(ui);
+        let palette = &theme::DARK;
         let rect = ui.max_rect();
         let left = Rect::from_min_max(rect.min, pos2(rect.left() + SIDEBAR_WIDTH, rect.bottom()));
         ui.painter().rect_filled(left, 0.0, palette.sidebar);
         ui.painter().vline(left.right() - 0.5, rect.y_range(), Stroke::new(1.0, palette.border));
-        let search = left.shrink2(vec2(12.0, 10.0));
+        let search = left.shrink2(vec2(13.0, 10.0));
         ui.scope_builder(UiBuilder::new().max_rect(search).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let edit = TextEdit::singleline(&mut self.search).id(search_id()).hint_text(RichText::new("Search hosts").color(palette.faint));
-            theme::text_edit(ui, edit, Some(Icon::Search), search.width() - 32.0);
+            if theme::text_edit(ui, edit, Some(Icon::Search), search.width() - 36.0).changed() {
+                self.search_folded.clear();
+            }
             if theme::icon_button(ui, Icon::Plus, "New host").clicked() {
                 self.new_host();
             }
         });
 
-        let right = Rect::from_min_max(pos2(left.right() + 24.0, rect.top()), pos2(rect.right() - 12.0, rect.bottom()));
+        let right = Rect::from_min_max(pos2(left.right() + 28.0, rect.top()), pos2(rect.right() - 20.0, rect.bottom()));
         ui.scope_builder(UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
             if theme::icon_button(ui, Icon::Settings, "Settings").clicked() {
                 self.open_settings();
+            }
+            let (icon, tip) = match (&self.lock, &self.settings.store) {
+                (Lock::Unlocking, _) => (Icon::Lock, "Unlocking KeePass…"),
+                (Lock::Unlocked(_), _) => (Icon::LockOpen, "KeePass unlocked"),
+                (Lock::Locked, Some(_)) => (Icon::Lock, "KeePass locked"),
+                (Lock::Locked, None) => (Icon::Lock, "Link a KeePass database"),
+            };
+            if matches!(self.lock, Lock::Unlocking) {
+                ui.add_sized([28.0, 28.0], egui::Spinner::new().size(15.0).color(palette.muted));
+            } else {
+                let lock = theme::icon_button(ui, icon, tip);
+                if matches!(self.lock, Lock::Locked) && self.settings.store.is_some() {
+                    ui.painter().circle_filled(lock.rect.center() + vec2(10.0, 7.0), 2.5, palette.accent);
+                }
+                if lock.clicked() {
+                    self.show_store();
+                }
             }
             let reload = theme::icon_button_turned(ui, Icon::Refresh, "Reload ssh config", self.reload_spin(ui.ctx()));
             if reload.clicked() {
                 self.reload();
             }
             self.reload_note(ui.ctx(), reload.rect);
-            let lock = match (&self.lock, &self.settings.store) {
-                (Lock::Unlocking, _) => {
-                    ui.add_sized([28.0, 28.0], egui::Spinner::new().size(15.0).color(palette.muted)).on_hover_text("Unlocking KeePass…");
-                    false
-                }
-                (Lock::Unlocked(_), _) => theme::icon_button(ui, Icon::LockOpen, "KeePass unlocked").clicked(),
-                (Lock::Locked, Some(_)) => theme::icon_button(ui, Icon::Lock, "KeePass locked").clicked(),
-                (Lock::Locked, None) => theme::icon_button(ui, Icon::Lock, "Link a KeePass database").clicked(),
-            };
-            if lock {
-                self.dialog = Some(Dialog::Store(StoreDialog::new(self)));
+            if matches!(self.page, Some(Page::File(_))) {
+                ui.separator();
+                self.actions(ui);
             }
-            ui.add_space(12.0);
-            let title = self.page.as_ref().map(Page::title).unwrap_or_default();
-            match &self.page {
-                Some(page) if page.changed() => {
-                    if theme::button_enabled(ui, page.can_save(), Kind::Primary, Some(Icon::Check), "Save").on_hover_text("Ctrl+S").clicked() {
-                        self.save_page();
-                    }
-                    if theme::button(ui, Kind::Secondary, None, "Discard").clicked() {
-                        self.discard();
-                    }
-                }
-                Some(Page::Host(page)) => {
-                    if let Some(alias) = page.alias().map(str::to_string)
-                        && theme::button(ui, Kind::Primary, Some(Icon::Play), "Connect").clicked()
-                    {
-                        self.connect(&alias);
-                    }
-                }
-                Some(Page::File(page)) => {
-                    let path = page.path().to_path_buf();
-                    if theme::button(ui, Kind::Secondary, Some(Icon::Edit), "Open in editor").on_hover_text("Edit the whole file in your editor").clicked() {
-                        self.open_in_editor(&path, None);
-                    }
-                }
-                None => {}
-            }
-            ui.add_space(8.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(title).font(theme::medium(16.0)).color(palette.text)).truncate());
+                if let Some(page) = &mut self.page {
+                    theme::icon(ui, Icon::File, 16.0, palette.lilac);
+                    match page {
+                        Page::Host(host) => {
+                            let open = host.breadcrumb(ui, &self.hosts);
+                            theme::alerts(ui, &host.alerts());
+                            if let Some((path, line)) = open {
+                                self.open_in_editor(&path, Some(line));
+                            }
+                        }
+                        Page::File(file) => {
+                            let path = display_path(file.path());
+                            let alerts = file.alerts();
+                            let space = if alerts.is_empty() { 0.0 } else { 28.0 + ui.spacing().item_spacing.x };
+                            let label = theme::elided(ui, &path, theme::medium(15.0), palette.text, ui.available_width() - space);
+                            let (rect, response) = ui.allocate_exact_size(label.size(), Sense::hover());
+                            ui.painter().galley(rect.min, label, palette.text);
+                            response.on_hover_text(path);
+                            theme::alerts(ui, &alerts);
+                        }
+                    }
+                }
             });
         });
+    }
+
+    /// The host banner and file toolbar both reserve the right edge for the current action.
+    fn actions(&mut self, ui: &mut Ui) {
+        match &self.page {
+            Some(page) if page.changed() => {
+                if theme::button_enabled(ui, page.can_save(), Kind::Primary, Some(Icon::Check), "Save").on_hover_text("Ctrl+S").clicked() {
+                    self.save_page();
+                }
+                if theme::button(ui, Kind::Secondary, None, "Discard").clicked() {
+                    self.discard();
+                }
+            }
+            Some(Page::Host(page)) => {
+                if let Some(alias) = page.alias().map(str::to_string)
+                    && theme::button_enabled(ui, self.writing_host() != Some(&alias), Kind::Primary, Some(Icon::Terminal), "Connect").clicked()
+                {
+                    self.connect(&alias);
+                }
+            }
+            Some(Page::File(page)) => {
+                let path = page.path().to_path_buf();
+                if theme::button(ui, Kind::Secondary, Some(Icon::Edit), "Open in editor").clicked() {
+                    self.open_in_editor(&path, None);
+                }
+            }
+            None => {}
+        }
     }
 
     /// The reload icon's angle while it spins after a reload.
@@ -822,7 +1079,7 @@ impl Sshore {
             .interactable(false)
             .show(ctx, |ui| {
                 ui.multiply_opacity(opacity);
-                let palette = theme::palette(ui);
+                let palette = &theme::DARK;
                 theme::dialog_frame(ctx).inner_margin(Margin::symmetric(10, 6)).corner_radius(6).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -836,38 +1093,52 @@ impl Sshore {
 
     /// The files in the order ssh reads them, each with its hosts.
     fn sidebar(&mut self, ui: &mut Ui) {
-        let palette = theme::palette(ui);
+        let palette = &theme::DARK;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
             // the previous row's block and its icon, to join hosts that share a block
             let mut previous: Option<((usize, usize), Rect)> = None;
-            for (index, row) in self.visible_rows().into_iter().enumerate() {
+            let rows = self.visible_rows();
+            let enter = self.enter_target(ui.ctx(), &rows);
+            for (index, row) in rows.into_iter().enumerate() {
                 let selected = self.selected.as_ref() == Some(&row.selection);
-                let (response, action) = match &row.selection {
+                let (response, action, fold) = match &row.selection {
                     Selection::File(path) => {
                         if index > 0 {
                             ui.add_space(10.0);
                         }
-                        let text = display_path(path);
+                        let text = if !self.hosts.files().iter().any(|other| other.path() != path && other.path().file_name() == path.file_name())
+                            && self.hosts.file_index(path) != Some(0)
+                        {
+                            path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                        } else {
+                            display_path(path)
+                        };
+                        let attention = self.sync.attention(path);
                         let row = theme::ListRow {
                             selected,
-                            icon: Icon::File,
+                            icon: if attention { Icon::Alert } else { Icon::File },
                             text: &text,
-                            font: theme::medium(12.5),
-                            text_color: palette.muted,
-                            indent: 0.0,
+                            font: theme::medium(13.0),
+                            text_color: if attention { palette.warning } else if selected { palette.text } else { palette.faint },
+                            file: Some((row.count, self.is_folded(path))),
+                            busy: false,
+                            enter: false,
                             action: (Icon::Edit, "Open in your editor"),
                         };
-                        row.show(ui)
+                        let (response, action, fold) = row.show(ui);
+                        (response.on_hover_text(display_path(path)), action, fold)
                     }
                     Selection::Host(alias) => {
                         let row = theme::ListRow {
                             selected,
                             icon: Icon::Server,
                             text: alias,
-                            font: egui::FontId::proportional(14.0),
-                            text_color: palette.text,
-                            indent: 10.0,
+                            font: if selected { theme::medium(14.0) } else { egui::FontId::proportional(14.0) },
+                            text_color: if selected { palette.text } else { palette.muted },
+                            file: None,
+                            busy: self.writing_host() == Some(alias),
+                            enter: enter == Some(index),
                             action: (Icon::Play, "Connect"),
                         };
                         row.show(ui)
@@ -890,6 +1161,12 @@ impl Sshore {
                 }
                 previous = row.block.map(|block| (block, icon));
                 match row.selection {
+                    Selection::File(path) if fold => {
+                        let folded = if self.search.trim().is_empty() { &mut self.folded } else { &mut self.search_folded };
+                        if !folded.insert(path.clone()) {
+                            folded.remove(&path);
+                        }
+                    }
                     Selection::File(path) if action => self.open_in_editor(&path, None),
                     Selection::Host(alias) if action => self.connect(&alias),
                     selection if response.clicked() => self.select(selection),
@@ -900,6 +1177,18 @@ impl Sshore {
     }
 
     fn details(&mut self, ui: &mut Ui) {
+        if matches!(self.page, Some(Page::Host(_))) {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+            theme::horizon(ui, rect, &mut self.wave);
+            let area = rect.shrink2(vec2(28.0, 0.0));
+            ui.scope_builder(UiBuilder::new().max_rect(area).layout(Layout::right_to_left(Align::Center)), |ui| {
+                self.actions(ui);
+                if let Some(Page::Host(host)) = self.page.as_mut() {
+                    let space = ui.available_rect_before_wrap();
+                    host.identity(ui, space);
+                }
+            });
+        }
         // each host and file keeps its own scroll position
         let shown = match (&self.page, &self.selected) {
             (Some(_), Some(Selection::Host(alias))) => format!("host {alias}"),
@@ -908,10 +1197,10 @@ impl Sshore {
             (None, _) => String::new(),
         };
         egui::ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
-            egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 10, bottom: 24 }).show(ui, |ui| match self.page {
+            egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 24 }).show(ui, |ui| match self.page {
                 Some(_) => {
                     // pages read best as one column; the empty state centres in the whole panel
-                    ui.set_max_width(ui.available_width().min(720.0));
+                    ui.set_max_width(ui.available_width().min(820.0));
                     self.show_page(ui)
                 }
                 None => self.nothing_selected(ui),
@@ -920,7 +1209,7 @@ impl Sshore {
     }
 
     fn nothing_selected(&self, ui: &mut Ui) {
-        let palette = theme::palette(ui);
+        let palette = &theme::DARK;
         ui.add_space((ui.available_height() / 3.0).max(40.0));
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
@@ -977,6 +1266,13 @@ impl egui_software_backend::App for Sshore {
         while let Ok(done) = self.done.try_recv() {
             self.apply(done);
         }
+        if let Lock::Unlocked(unlocked) = &self.lock {
+            if unlocked.lease.expired() {
+                self.drop_unlock();
+            } else if matches!(unlocked.lease.mode(), Retention::Timed { .. }) {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
         let now = Instant::now();
         if now >= self.next_keyring_check {
             self.sync_keyring();
@@ -988,20 +1284,36 @@ impl egui_software_backend::App for Sshore {
         if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(true)))) && self.changed_on_disk() {
             self.reload_quietly();
         }
+        if ctx.cumulative_pass_nr() > 0 {
+            let reviewing = match &self.dialog {
+                Some(Dialog::Sync(dialog)) => Some(dialog.path.clone()),
+                _ => None,
+            };
+            self.tick_sync(&ctx, reviewing.as_deref());
+        }
+        self.refresh_store(&ctx);
         self.navigate(&ctx);
         if self.page.as_ref().is_some_and(Page::can_save) && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_page();
         }
-        let palette = theme::palette(ui);
-        egui::Panel::top("header").exact_size(52.0).frame(Frame::NONE.fill(palette.background)).show(ui, |ui| self.header(ui));
+        let palette = &theme::DARK;
+        egui::Panel::top("header").exact_size(57.0).frame(Frame::NONE.fill(palette.toolbar)).show(ui, |ui| self.header(ui));
         egui::Panel::left("sidebar")
             .resizable(false)
             .exact_size(SIDEBAR_WIDTH)
-            .frame(Frame::NONE.fill(palette.sidebar).inner_margin(Margin::same(8)))
+            .frame(Frame::NONE.fill(palette.sidebar).inner_margin(Margin::symmetric(10, 5)))
             .show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().frame(Frame::NONE.fill(palette.background)).show(ui, |ui| self.details(ui));
         self.show_dialog(&ctx);
-        self.show_errors(&ctx);
+        self.notifications(&ctx);
+    }
+
+    fn on_exit(&mut self, _: &egui::Context) {
+        self.keyring.finish();
+        // Closing the window immediately after Save must not cut off the file replacement.
+        if let Some(write) = self.writing.take() {
+            let _ = write.thread.join();
+        }
     }
 }
 

@@ -3,16 +3,18 @@
 
 use std::path::PathBuf;
 
-use egui::{Id, Response, RichText, Sense, TextEdit, Ui, Vec2};
+use egui::{Align, Id, Layout, Response, RichText, TextEdit, Ui};
+use sshore_core::keyring::{self, Retention};
 use sshore_core::store::{self, Decrypted, StoreConfig, StoreKey};
 
 use crate::app::{self, Lock, Sshore, display_path};
+use crate::group_picker::GroupPicker;
 use crate::icons::Icon;
 use crate::theme::{self, Kind};
 
 /// Background results for the dialog; dropped when it closed meanwhile.
 pub(crate) enum Done {
-    Opened { job: u64, database: PathBuf, keyfile: Option<PathBuf>, group: Vec<String>, unlock: bool, key: StoreKey, opened: Result<Decrypted, String> },
+    Opened { job: u64, database: PathBuf, keyfile: Option<PathBuf>, group: Vec<String>, unlock: bool, opened: Result<Decrypted, String> },
     Picked { target: Target, path: Option<PathBuf> },
 }
 
@@ -27,34 +29,35 @@ enum Mode {
     Status,
     /// A database is linked but locked: ask for its password.
     Unlock,
-    /// Choose a database, open it, then choose the group.
+    /// Choose and open a database.
     Link,
+    /// Pick one of the opened database's groups before saving the link.
+    Groups(Box<Opened>),
 }
 
-/// An opened database in `Link` mode, waiting for its group to be chosen.
+/// The picker and the exact database it was opened for.
 struct Opened {
-    key: StoreKey,
     decrypted: Decrypted,
-    /// Index into the database's groups.
-    group: usize,
+    config: StoreConfig,
+    picker: GroupPicker,
     /// Opened with the key the app already holds; saving changes only the link.
     reused_key: bool,
 }
 
 impl Opened {
-    fn new(key: StoreKey, decrypted: Decrypted, current: &[String], reused_key: bool) -> Self {
-        let group = decrypted.contents.groups.iter().position(|(path, _)| path == current).unwrap_or(0);
-        Self { key, decrypted, group, reused_key }
+    fn new(decrypted: Decrypted, config: StoreConfig, reused_key: bool) -> Box<Self> {
+        let picker = GroupPicker::new(&decrypted.contents, &config.group);
+        Box::new(Self { decrypted, config, picker, reused_key })
     }
 }
 
 pub(crate) struct StoreDialog {
     mode: Mode,
+    retention: UnlockChoice,
     database: String,
     keyfile: String,
     password: String,
     show_password: bool,
-    opened: Option<Opened>,
     error: Option<String>,
     /// The database open running in the background.
     busy: Option<u64>,
@@ -73,11 +76,11 @@ impl StoreDialog {
         let path_value = |path: Option<&PathBuf>| path.map(|path| display_path(path)).unwrap_or_default();
         Self {
             mode,
+            retention: UnlockChoice::new(app.settings.keepass_unlock),
             database: path_value(config.map(|config| &config.database)),
             keyfile: path_value(config.and_then(|config| config.keyfile.as_ref())),
             password: String::new(),
             show_password: false,
-            opened: None,
             error: None,
             busy: None,
             focus: true,
@@ -89,20 +92,110 @@ impl StoreDialog {
             Mode::Status => "KeePass",
             Mode::Unlock => "Unlock KeePass",
             Mode::Link => "Link a KeePass database",
+            Mode::Groups(_) => "Choose a group",
         }
     }
 
     /// Shows the dialog; false once it closed.
     pub(crate) fn show(&mut self, app: &mut Sshore, ctx: &egui::Context) -> bool {
-        let modal = egui::Modal::new(Id::unique("store")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
-            ui.set_width(460.0);
-            if theme::dialog_title(ui, self.title()) {
+        // The group picker can hold a clone of the unlocked database when the keyring expires.
+        let requires_unlock = matches!(self.mode, Mode::Status) || matches!(&self.mode, Mode::Groups(opened) if opened.reused_key);
+        if requires_unlock && !matches!(app.lock, Lock::Unlocked(_)) {
+            return false;
+        }
+        let modal = egui::Modal::new(Id::unique("store")).frame(theme::dialog_frame(ctx).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(496.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+            let bottom = ui.cursor().top() + (ctx.content_rect().height() - 66.0).min(500.0);
+            let close = ui
+                .horizontal(|ui| {
+                    ui.label(RichText::new(self.title()).font(theme::medium(18.0)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close = theme::icon_button(ui, Icon::Close, "Close").clicked();
+                        if let Mode::Groups(opened) = &self.mode {
+                            let file = opened.config.database.file_name().unwrap_or_default().to_string_lossy();
+                            ui.add(egui::Label::new(RichText::new(file.as_ref()).size(13.0).color(theme::DARK.faint)).truncate())
+                                .on_hover_text(display_path(&opened.config.database));
+                        }
+                        close
+                    })
+                    .inner
+                })
+                .inner;
+            if close {
                 return false;
             }
-            match self.mode {
-                Mode::Status => self.status(app, ui),
-                Mode::Unlock => self.unlock(app, ui),
-                Mode::Link => self.link(app, ui),
+            ui.add_space(6.0);
+            let read_only = match (&self.mode, &app.lock) {
+                (Mode::Groups(opened), _) => opened.decrypted.read_only(),
+                (Mode::Status, Lock::Unlocked(unlocked)) => unlocked.decrypted.read_only(),
+                _ => None,
+            };
+            if let Some(reason) = read_only {
+                ui.horizontal_top(|ui| {
+                    theme::icon(ui, Icon::Info, 16.0, theme::DARK.warning);
+                    theme::note(ui, reason, theme::DARK.warning);
+                });
+            }
+            if let Some(error) = self.error.as_deref().or_else(|| app.keyring_warning()) {
+                egui::ScrollArea::vertical().id_salt("error").max_height(48.0).min_scrolled_height(20.0).show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        theme::icon(ui, Icon::Alert, 16.0, theme::DARK.danger);
+                        theme::note(ui, error, theme::DARK.danger);
+                    });
+                });
+            }
+
+            // Only the body can scroll. Keep both the title and actions in reach.
+            let height = bottom - ui.cursor().top() - theme::CONTROL_HEIGHT - 18.0;
+            let body = egui::ScrollArea::vertical().id_salt("fields").max_height(height);
+            let enabled = self.busy.is_none();
+            match &mut self.mode {
+                Mode::Status => {
+                    body.show(ui, |ui| self.status(app, ui));
+                    self.status_actions(app, ui)
+                }
+                Mode::Unlock => {
+                    let enter = body.show(ui, |ui| ui.add_enabled_ui(enabled, |ui| self.unlock(app, ui)).inner).inner;
+                    self.footer(app, ui, "Unlock", Some("Change…"), enter)
+                }
+                Mode::Link => {
+                    let enter = body.show(ui, |ui| ui.add_enabled_ui(enabled, |ui| self.link(app, ui)).inner).inner;
+                    self.footer(app, ui, "Open database", app.settings.store.is_some().then_some("Unlink"), enter)
+                }
+                Mode::Groups(opened) => {
+                    let enter = opened.picker.show(ui, &opened.decrypted.contents, height);
+                    let enabled = opened.picker.selected().is_some();
+                    let back = if opened.reused_key { "Change database" } else { "Back" };
+                    let (back, confirm) = theme::footer(ui, |ui| {
+                        let confirm = theme::button_enabled(ui, enabled, Kind::Primary, Some(Icon::Check), "Use group").clicked();
+                        let back = ui
+                            .with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let clicked = theme::button(ui, Kind::Secondary, Some(Icon::Back), back).clicked();
+                                ui.add_space(5.0);
+                                let hint = if !enabled {
+                                    "Esc  Clear search"
+                                } else if opened.picker.browsing() && !opened.reused_key {
+                                    "↑ ↓ Move    ← → Folders    Enter Select"
+                                } else {
+                                    "↑ ↓ Move    Enter Select"
+                                };
+                                ui.label(RichText::new(hint).size(12.0).color(theme::DARK.faint));
+                                clicked
+                            })
+                            .inner;
+                        (back, confirm)
+                    });
+                    if back {
+                        self.mode = Mode::Link;
+                        self.focus = true;
+                        self.error = None;
+                    } else if confirm || enter {
+                        return self.save(app);
+                    }
+                    true
+                }
             }
         });
         modal.inner && !modal.should_close()
@@ -117,12 +210,12 @@ impl StoreDialog {
                         Target::Database => &mut self.database,
                         Target::Keyfile => &mut self.keyfile,
                     } = display_path(&path);
-                    self.opened = None;
+                    self.error = None;
                 }
                 true
             }
             Done::Opened { job, .. } if Some(job) != self.busy => true,
-            Done::Opened { database, keyfile, group, unlock, key, opened, .. } => {
+            Done::Opened { database, keyfile, group, unlock, opened, .. } => {
                 self.busy = None;
                 match opened {
                     Err(err) => {
@@ -130,15 +223,15 @@ impl StoreDialog {
                         true
                     }
                     Ok(decrypted) if unlock && decrypted.contents.entries(&group).is_some() => {
-                        let result = app.finish_unlock(StoreConfig { database, keyfile, group }, key, decrypted);
+                        let result = self.configure(app, StoreConfig { database, keyfile, group }, Some(decrypted));
                         self.finish(result)
                     }
                     Ok(decrypted) => {
                         if unlock {
                             self.error = Some(format!("The group {} no longer exists; choose another.", store::display_group(&group)));
                         }
-                        self.mode = Mode::Link;
-                        self.opened = Some(Opened::new(key, decrypted, &group, false));
+                        self.show_password = false;
+                        self.mode = Mode::Groups(Opened::new(decrypted, StoreConfig { database, keyfile, group }, false));
                         true
                     }
                 }
@@ -146,32 +239,37 @@ impl StoreDialog {
         }
     }
 
-    fn status(&mut self, app: &mut Sshore, ui: &mut Ui) -> bool {
-        let (Lock::Unlocked(unlocked), Some(config)) = (&app.lock, &app.settings.store) else { return false };
+    fn status(&self, app: &Sshore, ui: &mut Ui) {
+        let (Lock::Unlocked(unlocked), Some(config)) = (&app.lock, &app.settings.store) else { return };
         let entries = match unlocked.decrypted.contents.entries(&config.group) {
             Some(entries) => entries.len().to_string(),
             None => "group not found".into(),
         };
-        let kept = if unlocked.remembered {
-            format!("for {} hours after unlocking", app.settings.remember_hours)
-        } else {
-            "while sshore runs".into()
+        let kept = match unlocked.lease.mode() {
+            _ if app.updating_keyring() => "Updating…".into(),
+            Retention::MemoryOnly => "Memory only · until sshore closes".into(),
+            Retention::Persistent => "Persistent · until you lock it".into(),
+            Retention::Timed { minutes } if minutes.is_multiple_of(60) => format!("{} h from unlock", minutes / 60),
+            Retention::Timed { minutes } => format!("{minutes} min from unlock"),
         };
-        let mut items = vec![
-            ("Database", display_path(&config.database)),
-            ("Group", store::display_group(&config.group)),
-            ("Entries", entries),
-            ("Stays unlocked", kept),
-        ];
+        let mut items =
+            vec![("Database", display_path(&config.database)), ("Group", store::display_group(&config.group)), ("Entries", entries), ("Stays unlocked", kept)];
         if let Some(keyfile) = &config.keyfile {
             items.push(("Key file", display_path(keyfile)));
         }
         theme::properties(ui, &items);
-        ui.add_space(8.0);
-        let (lock, change) = theme::footer(ui, |ui| {
+    }
+
+    fn status_actions(&mut self, app: &mut Sshore, ui: &mut Ui) -> bool {
+        let (lock, change, duration) = theme::footer(ui, |ui| {
             let lock = theme::button(ui, Kind::Primary, Some(Icon::Lock), "Lock").clicked();
-            (lock, theme::button(ui, Kind::Secondary, None, "Change…").clicked())
+            let change = theme::button(ui, Kind::Secondary, None, "Change…").clicked();
+            (lock, change, theme::button(ui, Kind::Secondary, None, "Lock duration…").clicked())
         });
+        if duration {
+            app.open_settings();
+            return false;
+        }
         if lock {
             app.lock();
             return false;
@@ -179,10 +277,8 @@ impl StoreDialog {
         if change {
             // the group can change without the password, the database with it
             if let (Lock::Unlocked(unlocked), Some(config)) = (&app.lock, &app.settings.store) {
-                self.opened = Some(Opened::new(unlocked.key.clone(), unlocked.decrypted.clone(), &config.group, true));
+                self.mode = Mode::Groups(Opened::new(unlocked.decrypted.clone(), config.clone(), true));
             }
-            self.mode = Mode::Link;
-            self.focus = true;
         }
         true
     }
@@ -197,28 +293,16 @@ impl StoreDialog {
         ui.add_space(12.0);
         let mut enter = false;
         theme::field(ui, "Password", "", |ui| enter = self.password_input(ui, true));
-        self.footer(app, ui, "Unlock", Some("Change…"), enter)
+        self.retention.show(ui) || enter
     }
 
     fn link(&mut self, app: &mut Sshore, ui: &mut Ui) -> bool {
-        let linked = app.settings.store.is_some();
         let focus_database = self.database.is_empty();
         let mut enter = false;
         theme::field(ui, "Database", "", |ui| enter |= self.path_input(app, ui, Target::Database, focus_database));
         theme::field(ui, "Key file (optional)", "", |ui| enter |= self.path_input(app, ui, Target::Keyfile, false));
-        if !self.opened.as_ref().is_some_and(|opened| opened.reused_key) {
-            theme::field(ui, "Password", "", |ui| enter |= self.password_input(ui, !focus_database));
-        }
-        if let Some(opened) = &mut self.opened {
-            let names: Vec<String> = opened.decrypted.contents.groups.iter().map(|(path, _)| store::display_group(path)).collect();
-            theme::field(ui, "Group", "Passwords are looked up in this group by host name: an entry titled user@host, else host.", |ui| {
-                egui::ComboBox::from_id_salt("group").width(ui.available_width()).show_index(ui, &mut opened.group, names.len(), |index| {
-                    names[index].clone()
-                });
-            });
-        }
-        let action = if self.opened.is_some() { "Save" } else { "Open" };
-        self.footer(app, ui, action, linked.then_some("Unlink"), enter)
+        theme::field(ui, "Password", "", |ui| enter |= self.password_input(ui, !focus_database));
+        self.retention.show(ui) || enter
     }
 
     /// Focuses `response` when the dialog just opened or changed mode and it is the `target`.
@@ -243,7 +327,7 @@ impl StoreDialog {
 
     /// A path with a button choosing it; returns whether Enter was pressed in it.
     fn path_input(&mut self, app: &Sshore, ui: &mut Ui, target: Target, focus: bool) -> bool {
-        let faint = theme::palette(ui).faint;
+        let faint = theme::DARK.faint;
         let (text, hint) = match target {
             Target::Database => (&mut self.database, "~/Passwords.kdbx"),
             Target::Keyfile => (&mut self.keyfile, "None"),
@@ -258,28 +342,16 @@ impl StoreDialog {
                 app::Done::Dialog(Done::Picked { target, path })
             });
         }
-        // a different file needs opening (with its password) before a group can be chosen
-        if response.changed() {
-            self.opened = None;
-        }
         self.take_focus(focus, &response);
         app::submitted(&response)
     }
 
-    /// The error, if any, and the buttons: `action`, and `other` (Change… or Unlink).
+    /// The form buttons: `action`, and `other` (Change… or Unlink).
     fn footer(&mut self, app: &mut Sshore, ui: &mut Ui, action: &str, other: Option<&str>, enter: bool) -> bool {
-        if let Some(error) = &self.error {
-            let danger = theme::palette(ui).danger;
-            ui.horizontal_top(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                Icon::Alert.paint(ui.painter(), rect, danger);
-                ui.add(egui::Label::new(RichText::new(error).color(danger)).wrap());
-            });
-        }
         let busy = self.busy.is_some();
         let (submit, other_clicked) = theme::footer(ui, |ui| {
-            let submit = theme::button_enabled(ui, !busy, Kind::Primary, None, action).clicked();
-            let other = other.is_some_and(|label| theme::button(ui, Kind::Secondary, None, label).clicked());
+            let submit = theme::button_enabled(ui, !busy && self.retention.value().is_some(), Kind::Primary, None, action).clicked();
+            let other = other.is_some_and(|label| theme::button_enabled(ui, !busy, Kind::Secondary, None, label).clicked());
             if busy {
                 ui.add(egui::Spinner::new().size(16.0));
             }
@@ -295,7 +367,7 @@ impl StoreDialog {
             let result = app.unlink();
             return self.finish(result);
         }
-        if (submit || enter) && !busy {
+        if (submit || enter) && !busy && self.retention.value().is_some() {
             return self.submit(app);
         }
         true
@@ -314,13 +386,12 @@ impl StoreDialog {
     fn submit(&mut self, app: &mut Sshore) -> bool {
         self.error = None;
         match self.mode {
-            Mode::Status => true,
+            Mode::Status | Mode::Groups(_) => true,
             Mode::Unlock => {
                 let Some(config) = app.settings.store.clone() else { return false };
                 self.open_database(app, config.database, config.keyfile, config.group, true);
                 true
             }
-            Mode::Link if self.opened.is_some() => self.save(app),
             Mode::Link => {
                 match self.config_from_inputs() {
                     Ok((database, keyfile)) => {
@@ -348,27 +419,26 @@ impl StoreDialog {
         self.busy = Some(job);
         app.worker.spawn(move || {
             let opened = Decrypted::open(&database, &key);
-            app::Done::Dialog(Done::Opened { job, database, keyfile, group, unlock, key, opened })
+            app::Done::Dialog(Done::Opened { job, database, keyfile, group, unlock, opened })
         });
     }
 
     fn save(&mut self, app: &mut Sshore) -> bool {
-        let Some(opened) = &self.opened else { return true };
-        let (database, keyfile) = match self.config_from_inputs() {
-            Ok(paths) => paths,
-            Err(err) => {
-                self.error = Some(err);
-                return true;
-            }
-        };
-        let group = opened.decrypted.contents.groups.get(opened.group).map(|(path, _)| path.clone()).unwrap_or_default();
-        let config = StoreConfig { database, keyfile, group };
-        let result = if opened.reused_key {
-            app.link(config)
-        } else {
-            app.finish_unlock(config, opened.key.clone(), opened.decrypted.clone())
-        };
+        let Mode::Groups(opened) = &self.mode else { return true };
+        let Some(index) = opened.picker.selected() else { return true };
+        let mut config = opened.config.clone();
+        config.group = opened.decrypted.contents.groups[index].0.clone();
+        let result = self.configure(app, config, (!opened.reused_key).then(|| opened.decrypted.clone()));
         self.finish(result)
+    }
+
+    fn configure(&self, app: &mut Sshore, config: StoreConfig, opened: Option<Decrypted>) -> Result<(), String> {
+        let mut settings = app.settings.clone();
+        settings.store = Some(config);
+        if opened.is_some() {
+            settings.keepass_unlock = self.retention.value().ok_or("Choose a valid unlock duration.")?;
+        }
+        app.configure(settings, opened)
     }
 
     /// Closes the dialog after `result`, or shows its error; false when closed.
@@ -387,5 +457,104 @@ fn expand_home(path: &str) -> PathBuf {
     match (path.strip_prefix("~/"), sshore_core::paths::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
+    }
+}
+
+/// Shared by Settings and interactive unlocks. Keep the text separate from
+/// the selected mode so switching tabs never discards a custom duration.
+pub(crate) struct UnlockChoice {
+    selected: Choice,
+    amount: String,
+    hours: bool,
+    timed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Memory,
+    Timed,
+    Persistent,
+}
+
+impl UnlockChoice {
+    pub(crate) fn new(mode: Retention) -> Self {
+        Self::with_support(mode, keyring::supports_timeout())
+    }
+
+    fn with_support(mode: Retention, timed: bool) -> Self {
+        let (selected, minutes) = match mode {
+            Retention::Timed { minutes } if timed => (Choice::Timed, minutes),
+            Retention::Persistent => (Choice::Persistent, 480),
+            _ => (Choice::Memory, 480),
+        };
+        let hours = minutes.is_multiple_of(60);
+        let amount = if hours { minutes / 60 } else { minutes }.to_string();
+        Self { selected, amount, hours, timed }
+    }
+
+    pub(crate) fn value(&self) -> Option<Retention> {
+        match self.selected {
+            Choice::Memory => Some(Retention::MemoryOnly),
+            Choice::Persistent => Some(Retention::Persistent),
+            Choice::Timed => Retention::timed(self.amount.trim().parse::<u32>().ok()?.checked_mul(if self.hours { 60 } else { 1 })?),
+        }
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut Ui) -> bool {
+        let mut enter = false;
+        theme::field(ui, "Keep KeePass unlocked", "", |ui| {
+            let memory = (Choice::Memory, "Memory only");
+            let persistent = (Choice::Persistent, "Persistent");
+            if self.timed {
+                theme::segmented(ui, &mut self.selected, &[memory, (Choice::Timed, "Timed"), persistent]);
+            } else {
+                theme::segmented(ui, &mut self.selected, &[memory, persistent]);
+            }
+            let top = ui.cursor().top();
+            match self.selected {
+                Choice::Memory => theme::note(ui, "Until you lock KeePass or close this instance of sshore.", theme::DARK.muted),
+                Choice::Persistent => theme::note(ui, "Save the full unlock key in the OS credential store, including any key-file contribution. Lock removes it.", theme::DARK.muted),
+                Choice::Timed => {
+                    ui.horizontal(|ui| {
+                        ui.label("Lock after");
+                        enter = app::submitted(&theme::text_input(ui, &mut self.amount, "", None, 78.0));
+                        ui.allocate_ui(egui::vec2(210.0, theme::CONTROL_HEIGHT), |ui| {
+                            theme::segmented(ui, &mut self.hours, &[(false, "Minutes"), (true, "Hours")]);
+                        });
+                    });
+                    if self.value().is_none() {
+                        theme::note(ui, "Enter a positive whole number within the keyring’s timeout range.", theme::DARK.danger);
+                    } else {
+                        theme::note(ui, "Count from unlock. Reopening sshore or connecting won’t restart the timer.", theme::DARK.muted);
+                    }
+                }
+            }
+            if self.timed {
+                ui.add_space((top + 62.0 - ui.cursor().top()).max(0.0));
+            }
+        });
+        enter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_offer_timed_unlock_when_supported() {
+        for mode in [Retention::Persistent, Retention::MemoryOnly] {
+            assert_eq!(UnlockChoice::with_support(mode, false).value(), Some(mode));
+        }
+        let timed = Retention::Timed { minutes: 45 };
+        assert_eq!(UnlockChoice::with_support(timed, false).value(), Some(Retention::MemoryOnly));
+        let mut choice = UnlockChoice::with_support(timed, true);
+        assert_eq!(choice.value(), Some(timed));
+        choice.hours = true;
+        assert_eq!(choice.value(), Some(Retention::Timed { minutes: 2700 }));
+        for bad in ["", "0", "1.5", "-1", "4294967295"] {
+            choice.amount = bad.to_owned();
+            assert!(choice.value().is_none());
+        }
     }
 }

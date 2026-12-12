@@ -7,16 +7,16 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use egui::{RichText, TextEdit, Ui};
+use egui::{Align, Layout, RichText, TextEdit, Ui, vec2};
 use sshore_core::config::{Block, ConfigFile};
 use sshore_core::edit::{self, AuthChoice, HostEdit, Loaded, Problem};
 use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source, Value};
 use sshore_core::hosts::Hosts;
 use sshore_core::store::{self, never_save};
 
-use crate::app::{Done, Lock, Selection, Sshore, display_path, source_label};
+use crate::app::{Lock, Selection, Sshore, display_path, source_label};
 use crate::icons::Icon;
-use crate::page::{Saved, breaks, include_loop, load, located, looping, overlay, problem_notes};
+use crate::page::{Saved, breaks, include_loop, load, located, looping, overlay, problem_alerts};
 use crate::theme;
 
 /// Keys the form has fields for; values for them from elsewhere show in the fields.
@@ -42,6 +42,7 @@ pub(crate) struct HostPage {
     /// A new password to save in KeePass; empty keeps the saved one.
     password: String,
     show_password: bool,
+    password_conflict: bool,
     /// Give the host its own `Host` line instead of the one it shares.
     alone: bool,
     /// The user chose never to save this host's password.
@@ -55,6 +56,8 @@ pub(crate) struct HostPage {
     delete_armed: bool,
     /// Put the cursor into the name field at the next frame.
     focus_name: bool,
+    show_other: bool,
+    show_inherited: bool,
 }
 
 /// The result of saving the form, worked out but not written.
@@ -154,6 +157,8 @@ impl HostPage {
         let by_host = existing.as_ref().is_some_and(|(alias, _)| effective::evaluate(Destination::host(alias), &files).get("hostname").is_none());
         let mut page = Self {
             focus_name: existing.is_none(),
+            show_other: false,
+            show_inherited: false,
             existing,
             header,
             others_before: None,
@@ -165,6 +170,7 @@ impl HostPage {
             loaded,
             password: String::new(),
             show_password: false,
+            password_conflict: false,
             alone: false,
             never_save: false,
             plan: Err(String::new()),
@@ -190,12 +196,16 @@ impl HostPage {
         self.existing.as_ref().map(|(alias, _)| alias.as_str())
     }
 
+    pub(crate) fn edits(&self, path: &Path) -> bool {
+        self.file == path || self.existing.as_ref().is_some_and(|(_, p)| p == path)
+    }
+
     pub(crate) fn changed(&self) -> bool {
         self.existing.is_none() || self.edit != self.original || self.file != self.existing_file() || self.alone || !self.password.is_empty()
     }
 
     pub(crate) fn can_save(&self) -> bool {
-        self.plan.as_ref().is_ok_and(|plan| !plan.blocking)
+        !self.password_conflict && self.plan.as_ref().is_ok_and(|plan| !plan.blocking)
     }
 
     pub(crate) fn errors(&self) -> Vec<String> {
@@ -382,6 +392,29 @@ impl HostPage {
         found
     }
 
+    /// A refresh must never replace a draft or silently turn it into an
+    /// overwrite of a password that changed after typing began.
+    pub(crate) fn store_changed(&mut self, config: &store::StoreConfig, before: &store::Decrypted, after: &store::Decrypted) {
+        if self.password.is_empty() {
+            return;
+        }
+        let Some(plan) = self.shown() else { return };
+        let alias = self.alias().unwrap_or_else(|| self.edit.alias.trim());
+        let user = plan.effective.user();
+        let old = store::password(before.database(), config, alias, &user);
+        let new = store::password(after.database(), config, alias, &user);
+        if new != old && new.as_ref().is_none_or(|(_, p)| p.as_str() != self.password) {
+            self.password_conflict = true;
+        }
+    }
+
+    pub(crate) fn restore_password(&mut self, alias: &str, user: &str, draft: String) {
+        if self.alias() == Some(alias) && self.password.is_empty() && self.shown().is_some_and(|plan| plan.effective.user() == user) {
+            self.password = draft;
+            self.show_password = false;
+        }
+    }
+
     /// Writes the plan, and changes KeePass as needed in the background.
     pub(crate) fn save(&mut self, app: &mut Sshore) -> Result<Saved, String> {
         // Ctrl+S can come before this frame's form changes were planned
@@ -389,6 +422,20 @@ impl HostPage {
         let plan = self.plan.as_ref().map_err(Clone::clone)?;
         if plan.blocking {
             return Err("Fix the problems marked in red first.".into());
+        }
+        let alias = self.edit.alias.trim().to_string();
+        let rename = self.alias().map(str::to_string).filter(|old| *old != alias);
+        if (rename.is_some() || !self.password.is_empty()) && let Some(host) = app.writing_host() {
+            return Err(format!("KeePass is still saving {host}. Try again when it finishes."));
+        }
+        if self.password_conflict {
+            return Err("Choose which password to keep before saving.".into());
+        }
+        if !self.password.is_empty() {
+            let Lock::Unlocked(unlocked) = &app.lock else { return Err("Unlock KeePass before saving the password.".into()) };
+            if let Some(reason) = unlocked.decrypted.read_only() {
+                return Err(reason.to_owned());
+            }
         }
         // a move writes two files: both must be as read before either is written
         for (index, _) in &plan.writes {
@@ -400,31 +447,19 @@ impl HostPage {
                 return Err(if written > 0 { format!("{err}. The host was added to its new file but is still in the old one.") } else { err });
             }
         }
-        let alias = self.edit.alias.trim().to_string();
         let user = plan.effective.user();
-        let rename = self.alias().map(str::to_string).filter(|old| *old != alias);
         let password = std::mem::take(&mut self.password);
         if let (Lock::Unlocked(unlocked), Some(config)) = (&app.lock, app.settings.store.clone())
+            && unlocked.decrypted.read_only().is_none()
             && (rename.is_some() || !password.is_empty())
         {
-            let key = unlocked.key.clone();
-            let alias = alias.clone();
-            app.worker.spawn(move || {
-                let mut result = Ok(());
-                if let Some(old) = rename {
-                    result = store::rename_host(&config, &key, &old, &alias).map(drop).map_err(|err| format!("KeePass entries not renamed: {err}"));
-                }
-                if result.is_ok() && !password.is_empty() {
-                    result = store::save_password(&config, &key, &alias, &user, &password).map(drop).map_err(|err| format!("Password not saved: {err}"));
-                }
-                Done::StoreChanged(result)
-            });
+            app.write_store(config, unlocked.decrypted.clone(), rename, alias.clone(), user, password);
         } else if let Some(old) = &rename
             && app.settings.store.as_ref().is_some_and(|config| {
                 store::Index::load(config).is_some_and(|entries| entries.iter().any(|entry| entry.title == *old || entry.title.ends_with(&format!("@{old}"))))
             })
         {
-            app.error(format!("The saved password is still under \"{old}\" in KeePass: unlock and rename the host again, or rename the entry yourself."));
+            app.error(format!("The saved password is still under \"{old}\" in KeePass. Rename that entry to \"{alias}\"."));
         }
         Ok(Saved { select: Some(Selection::Host(alias)) })
     }
@@ -444,145 +479,211 @@ impl HostPage {
         Ok(Saved { select: None })
     }
 
-    pub(crate) fn show(&mut self, app: &mut Sshore, ui: &mut Ui) -> Option<Saved> {
-        self.refresh(app.hosts());
-        let palette = theme::palette(ui);
-        let width = ui.available_width() - 140.0 - 12.0 - 32.0;
-        let hint = |text: &str| RichText::new(text).color(palette.faint);
-
-        if let Ok(plan) = &self.plan
-            && !plan.others.is_empty()
-        {
-            ui.add_space(8.0);
-            theme::note(ui, &format!("Saving also changes {}.", plan.others.join(", ")), palette.warning);
-        }
-        theme::section(ui, "Host");
-        theme::card(ui, |ui| {
-            theme::form_row(ui, true, "Name", |ui| {
-                let name = theme::text_edit(ui, TextEdit::singleline(&mut self.edit.alias).id_salt("edit-alias").hint_text(hint("What you type after ssh")), None, width);
-                if std::mem::take(&mut self.focus_name) {
-                    name.request_focus();
-                }
-                if self.alias().is_some_and(|old| old != self.edit.alias.trim())
-                    && let Some(plan) = self.shown()
-                    && !plan.untouched.is_empty()
-                {
-                    let text = format!(
-                        "Not rewritten, check these yourself: {}.",
-                        plan.untouched.join(", ")
-                    );
-                    theme::note(ui, &text, palette.warning);
-                }
-                self.sharing_note(ui);
-            });
-            theme::form_row(ui, false, "Description", |ui| {
-                let edit = TextEdit::multiline(&mut self.edit.description).id_salt("edit-description").desired_rows(1).hint_text(hint("A comment above the Host line"));
-                theme::text_edit(ui, edit, None, width);
-            });
-            theme::form_row(ui, false, "File", |ui| {
-                egui::ComboBox::from_id_salt("host-file").width(width).selected_text(display_path(&self.file)).show_ui(ui, |ui| {
-                    // a file read only for some hosts may not be read for this one
-                    let conditional = |path: &Path| app.hosts().files().iter().any(|file| file.path() == path && file.conditional());
+    pub(crate) fn breadcrumb(&mut self, ui: &mut Ui, hosts: &Hosts) -> Option<(PathBuf, usize)> {
+        let palette = &theme::DARK;
+        let path = display_path(&self.file);
+        let width = ui.painter().layout_no_wrap(path.clone(), egui::FontId::proportional(13.0), palette.text).size().x + 38.0;
+        ui.scope(|ui| {
+            ui.spacing_mut().button_padding = vec2(3.0, 4.0);
+            let inactive = &mut ui.visuals_mut().widgets.inactive;
+            inactive.weak_bg_fill = palette.toolbar;
+            inactive.bg_fill = palette.toolbar;
+            inactive.bg_stroke = egui::Stroke::NONE;
+            egui::ComboBox::from_id_salt("host-file")
+                .selected_text(RichText::new(&path).size(13.0).color(palette.muted))
+                .width(width.min((ui.available_width() - 112.0).max(80.0)))
+                .truncate()
+                .icon(|ui, rect, _, _| Icon::Down.paint(ui.painter(), rect, theme::DARK.muted))
+                .show_ui(ui, |ui| {
                     let current = self.existing_file();
-                    for loaded in self.loaded.iter().filter(|loaded| !conditional(&loaded.path) || loaded.path == current) {
-                        ui.selectable_value(&mut self.file, loaded.path.clone(), display_path(&loaded.path));
+                    for loaded in &self.loaded {
+                        if loaded.path == current || !hosts.files().iter().any(|file| file.path() == loaded.path && file.conditional()) {
+                            ui.selectable_value(&mut self.file, loaded.path.clone(), display_path(&loaded.path));
+                        }
                     }
-                });
-                if self.existing.as_ref().is_some_and(|(_, file)| *file != self.file) {
-                    theme::note(ui, "Saving moves the host into this file.", palette.muted);
-                }
-            });
+                })
+                .response
+                .on_hover_text(format!("Move to another file\n{path}"));
         });
+        let (_, file) = self.existing.as_ref()?;
+        if *file != self.file {
+            return None;
+        }
+        let line = self.header + 1;
+        if theme::source_link(ui, line) { Some((file.clone(), line)) } else { None }
+    }
 
-        let plan = self.plan.as_ref().ok().or(self.last_plan.as_ref());
-        theme::section(ui, "Connection");
-        theme::card(ui, |ui| {
-            let fields: [(&str, &str, &mut String, &str); 4] = [
-                ("Host name", "hostname", &mut self.edit.host_name, "Name or address to connect to"),
-                ("User", "user", &mut self.edit.user, "User to log in as"),
-                ("Port", "port", &mut self.edit.port, "22"),
-                ("Jump hosts", "proxyjump", &mut self.edit.jumps, "Hosts to connect through, e.g. bastion"),
-            ];
-            for (index, (label, key, text, fallback)) in fields.into_iter().enumerate() {
-                theme::form_row(ui, index == 0, label, |ui| {
-                    let placeholder = plan.and_then(|plan| inherited(plan, key)).unwrap_or_else(|| fallback.to_string());
-                    theme::text_edit(ui, TextEdit::singleline(text).id_salt(key).hint_text(hint(&placeholder)), None, width);
-                    if let Some(plan) = plan {
-                        value_notes(ui, plan, key, !text.trim().is_empty());
-                    }
-                });
+    pub(crate) fn identity(&mut self, ui: &mut Ui, space: egui::Rect) {
+        let rect = space.shrink2(vec2(0.0, 12.0));
+        ui.scope_builder(egui::UiBuilder::new().id_salt(("identity", self.alias())).max_rect(rect).layout(Layout::top_down(Align::Min)), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let name = theme::inline_edit(ui, TextEdit::singleline(&mut self.edit.alias).id_salt("edit-alias").font(theme::medium(26.0)).hint_text("New host"));
+            if std::mem::take(&mut self.focus_name) {
+                name.request_focus();
             }
+            let color = theme::DARK.muted;
+            // Fit a single line without scrolling. The scroll fade would paint a
+            // flat rectangle over the pattern when a longer description wraps.
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+            egui::ScrollArea::vertical().id_salt("host-description").max_height(24.0).min_scrolled_height(20.0).show(ui, |ui| {
+                ui.add_space(2.0); // Keep the focus outline inside the scroll area's clip.
+                theme::inline_edit(
+                    ui,
+                    TextEdit::multiline(&mut self.edit.description)
+                        .id_salt("edit-description")
+                        .desired_rows(1)
+                        .text_color(color)
+                        .hint_text("Add a description"),
+                );
+            });
         });
+    }
 
-        theme::section(ui, "Authentication");
-        theme::card(ui, |ui| {
-            theme::form_row(ui, true, "Method", |ui| {
-                let options = [(AuthChoice::KeyThenPassword, "Key, then password"), (AuthChoice::KeyOnly, "Key only"), (AuthChoice::Password, "Password")];
-                theme::segmented(ui, &mut self.edit.auth, &options);
+    pub(crate) fn alerts(&self) -> Vec<theme::Alert> {
+        let mut alerts = match &self.plan {
+            Ok(plan) => {
+                let mut alerts = problem_alerts(&plan.problems);
+                if !plan.others.is_empty() {
+                    alerts.push(theme::Alert { message: format!("Saving also changes {}.", plan.others.join(", ")), fatal: false });
+                }
+                if !plan.untouched.is_empty() {
+                    let message = format!("Check these references manually. They will stay unchanged. {}", plan.untouched.join(", "));
+                    alerts.push(theme::Alert { message, fatal: false });
+                }
+                alerts
+            }
+            Err(err) => vec![theme::Alert { message: err.clone(), fatal: true }],
+        };
+        if self.existing.as_ref().is_some_and(|(_, file)| *file != self.file) {
+            alerts.push(theme::Alert { message: "Saving moves this host into the selected file.".into(), fatal: false });
+        }
+        alerts
+    }
+
+    pub(crate) fn show(&mut self, app: &mut Sshore, ui: &mut Ui) -> Option<Saved> {
+        let palette = &theme::DARK;
+        self.sharing_note(ui);
+        let plan = self.plan.as_ref().ok().or(self.last_plan.as_ref());
+        theme::section(ui, Icon::Network, "Connection");
+        let width = ui.available_width();
+        let small = (width * 0.21).max(108.0);
+        let user = width * 0.44;
+        let field = |ui: &mut Ui, width, label, key, text: &mut String, fallback: &str| {
+            column(ui, width, label, |ui, caption| {
+                let jumps = key == "proxyjump";
+                if jumps {
+                    jump_help(ui, caption);
+                }
+                let inherited = plan.and_then(|plan| inherited(plan, key));
+                let choose = jumps && (inherited.is_none() || !text.is_empty());
+                let placeholder = inherited.unwrap_or_else(|| fallback.to_string());
+                let edit = TextEdit::singleline(text).id_salt(key).hint_text(RichText::new(&placeholder).color(palette.faint));
+                let action = choose.then_some((Icon::Down, "Choose a jump host"));
+                let (response, clicked) = theme::text_edit_with(ui, edit, jumps.then_some(Icon::Route), action, width);
+                if choose {
+                    jump_menu(&response, clicked, app.hosts(), self.edit.alias.trim(), text);
+                } else if text.is_empty() {
+                    response.on_hover_text(placeholder);
+                }
                 if let Some(plan) = plan {
-                    let applies = Auth::of(&plan.effective);
-                    let chosen = match self.edit.auth {
-                        AuthChoice::KeyThenPassword => Auth::KeyThenPassword,
-                        AuthChoice::KeyOnly => Auth::KeyOnly,
-                        AuthChoice::Password => Auth::PasswordOnly,
-                    };
-                    if applies != chosen {
-                        theme::note(ui, &format!("Applies: {}, because of settings from the rest of the config (below).", applies.describe()), palette.warning);
-                    }
+                    value_notes(ui, plan, key, !text.trim().is_empty());
                 }
             });
-            theme::form_row(ui, false, "Keys", |ui| {
+        };
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            field(ui, width - small - 14.0, "Host name", "hostname", &mut self.edit.host_name, "Name or address");
+            field(ui, small, "Port", "port", &mut self.edit.port, "22");
+        });
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            field(ui, user, "User", "user", &mut self.edit.user, "User to log in as");
+            field(ui, width - user - 14.0, "Jump hosts", "proxyjump", &mut self.edit.jumps, "Direct connection");
+        });
+        theme::section(ui, Icon::Key, "Authentication");
+        let options = [(AuthChoice::KeyThenPassword, "Key, then password"), (AuthChoice::KeyOnly, "Key only"), (AuthChoice::Password, "Password")];
+        theme::segmented(ui, &mut self.edit.auth, &options);
+        if let Some(plan) = plan {
+            let applies = Auth::of(&plan.effective);
+            let chosen = match self.edit.auth {
+                AuthChoice::KeyThenPassword => Auth::KeyThenPassword,
+                AuthChoice::KeyOnly => Auth::KeyOnly,
+                AuthChoice::Password => Auth::PasswordOnly,
+            };
+            if applies != chosen {
+                theme::note(ui, &format!("Applies: {}, because of inherited settings.", applies.describe()), palette.warning);
+            }
+        }
+        let password_width = if matches!(app.lock, Lock::Unlocked(_)) { width * 0.4 } else { small.max(136.0) };
+        let keys_width = width - password_width - 14.0;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            column(ui, keys_width, "Identity files", |ui, _| {
                 let placeholder = plan.map_or_else(String::new, inherited_keys);
-                let edit = TextEdit::multiline(&mut self.edit.identity_files).id_salt("edit-keys").desired_rows(1).hint_text(hint(&placeholder));
-                theme::text_edit(ui, edit, None, width);
-                ui.checkbox(&mut self.edit.identities_only, "Only these keys, not others from the agent");
+                let edit = TextEdit::multiline(&mut self.edit.identity_files)
+                    .id_salt("edit-keys")
+                    .desired_rows(1)
+                    .hint_text(RichText::new(&placeholder).color(palette.faint));
+                theme::text_edit(ui, edit, Some(Icon::Key), keys_width).on_hover_text(placeholder);
                 if let Some(plan) = plan {
                     value_notes(ui, plan, "identityfile", false);
                 }
             });
             if let Some(plan) = plan {
-                let user = plan.effective.user();
-                let alias = self.edit.alias.trim().to_string();
-                password_row(app, ui, (&mut self.password, &mut self.show_password), (&alias, &user, self.never_save), width);
+                column(ui, password_width, "Password", |ui, _| {
+                    let user = plan.effective.user();
+                    password_field(app, ui, (&mut self.password, &mut self.show_password), (self.edit.alias.trim(), &user, self.never_save), password_width);
+                });
             }
         });
-
-        theme::section(ui, "Other settings");
-        theme::card(ui, |ui| {
-            ui.add_space(8.0);
-            let edit = TextEdit::multiline(&mut self.edit.other)
-                .id_salt("edit-other")
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(3)
-                .hint_text(hint("Any other ssh_config lines for this host, e.g. ForwardAgent yes"));
-            theme::text_edit(ui, edit, None, ui.available_width());
-            ui.add_space(4.0);
-            if let Some(plan) = plan {
-                for value in plan.effective.shadowed().iter().filter(|value| plan.own(&value.source) && !FORM_KEYS.contains(&value.key.as_str())) {
-                    theme::note(ui, &not_applied(&plan.effective, value), palette.warning);
+        if self.password.is_empty() {
+            self.password_conflict = false;
+        }
+        if self.password_conflict && matches!(app.lock, Lock::Unlocked(_)) {
+            ui.horizontal_wrapped(|ui| {
+                theme::icon(ui, Icon::Info, 16.0, palette.warning);
+                theme::note(ui, "Password changed elsewhere.", palette.warning);
+                if ui.link("Use KeePass").clicked() {
+                    self.password.clear();
+                    self.show_password = false;
+                    self.password_conflict = false;
                 }
-            }
-            match &self.plan {
-                Ok(plan) => problem_notes(ui, &plan.problems),
-                Err(err) if !err.is_empty() => theme::note(ui, err, palette.danger),
-                Err(_) => {}
-            }
-            ui.add_space(4.0);
-        });
-
+                if ui.link("Keep my edit").clicked() {
+                    self.password_conflict = false;
+                }
+            });
+        }
+        ui.checkbox(&mut self.edit.identities_only, RichText::new("Only use the listed keys").size(13.0).color(palette.muted));
+        ui.add_space(4.0);
+        let lines = self.edit.other.lines().count();
+        let count = if lines == 0 {
+            String::new()
+        } else if lines == 1 {
+            "1 line".into()
+        } else {
+            format!("{lines} lines")
+        };
+        theme::disclosure(ui, "Other settings", &count, &mut self.show_other);
+        if self.show_other {
+            theme::code_edit(ui, "edit-other", &mut self.edit.other, "Additional ssh_config lines");
+        }
         if let Some(plan) = plan {
+            for value in plan.effective.shadowed().iter().filter(|value| plan.own(&value.source) && !FORM_KEYS.contains(&value.key.as_str())) {
+                theme::note(ui, &not_applied(&plan.effective, value), palette.warning);
+            }
             let rows = from_elsewhere(plan);
             if !rows.is_empty() {
-                theme::section(ui, "From the rest of the config");
-                theme::note(
-                    ui,
-                    "Rules and other blocks that apply to this host. For most settings the first value ssh finds wins; key files, \
-                     forwards and SendEnv add up. Click a place to open it in your editor.",
-                    palette.muted,
-                );
-                ui.add_space(6.0);
-                if let Some(Source::Line { file, line }) = rows.show(ui) {
-                    app.open_in_editor(&file, Some(line));
+                theme::disclosure(ui, "Inherited settings", &format!("{} settings", rows.items.len()), &mut self.show_inherited);
+                if self.show_inherited {
+                    theme::note(
+                        ui,
+                        "The first value usually wins. Key files, forwards and SendEnv add up. Click a source to open it in your editor.",
+                        palette.muted,
+                    );
+                    if let Some(Source::Line { file, line }) = rows.show(ui) {
+                        app.open_in_editor(&file, Some(line));
+                    }
                 }
             }
         }
@@ -614,32 +715,38 @@ impl HostPage {
                 self.delete_armed = !self.delete_armed;
             }
         }
+        // The toolbar reads this plan before the form is drawn on the next pass.
+        self.refresh(app.hosts());
         saved
     }
 
     /// Under the name: the other hosts on its `Host` line, and other blocks naming it.
     fn sharing_note(&mut self, ui: &mut Ui) {
-        let palette = theme::palette(ui);
+        let palette = &theme::DARK;
         let sharing = self.sharing();
         let name = self.alias().unwrap_or_default().to_string();
         if !sharing.is_empty() {
             let others = sharing.join(" ");
-            let keep = if sharing.len() == 1 { "keeps" } else { "keep" };
-            let all = if sharing.len() == 1 { "both" } else { "all of them" };
-            if self.existing.as_ref().is_some_and(|(_, file)| *file != self.file) {
-                theme::note(ui, &format!("Moves {name} alone, with a copy of the settings; {others} {keep} them here."), palette.muted);
+            let moving = self.existing.as_ref().is_some_and(|(_, file)| *file != self.file);
+            let text = if moving {
+                format!("Only {name} moves. Settings for {others} stay here.")
             } else if self.alone {
-                let text = format!("{name} gets its own Host line, above the shared one, starting with the same settings; {others} {keep} them as they are.");
-                theme::note(ui, &text, palette.muted);
-                if theme::button(ui, theme::Kind::Secondary, None, "Keep sharing").clicked() {
-                    self.alone = false;
-                }
+                format!("Editing {name} separately. Settings for {others} stay unchanged.")
             } else {
-                theme::note(ui, &format!("Shares its Host line with {others}: the settings below apply to {all}."), palette.warning);
-                if theme::button(ui, theme::Kind::Secondary, Some(Icon::Split), &format!("Edit {name} alone")).clicked() {
-                    self.alone = true;
+                format!("These settings also apply to {others}.")
+            };
+            ui.horizontal(|ui| {
+                theme::icon(ui, Icon::Split, 16.0, palette.lilac);
+                let action = if self.alone { "Keep sharing".to_string() } else { format!("Edit {name} alone") };
+                let link_width = if moving { 0.0 } else { ui.painter().layout_no_wrap(action.clone(), egui::FontId::proportional(14.0), palette.lilac).size().x + 12.0 };
+                let label = theme::elided(ui, &text, egui::FontId::proportional(13.0), palette.lilac, ui.available_width() - link_width);
+                let (rect, response) = ui.allocate_exact_size(label.size(), egui::Sense::hover());
+                ui.painter().galley(rect.min, label, palette.lilac);
+                response.on_hover_text(text);
+                if !moving && ui.link(action).clicked() {
+                    self.alone = !self.alone;
                 }
-            }
+            });
         }
         let Some((alias, file)) = &self.existing else { return };
         let mut also = Vec::new();
@@ -659,27 +766,130 @@ impl HostPage {
 }
 
 /// The KeePass password: a field for a new one while unlocked, else where it comes from.
-fn password_row(app: &Sshore, ui: &mut Ui, (password, show_password): (&mut String, &mut bool), (alias, user, never_save): (&str, &str, bool), width: f32) {
-    let palette = theme::palette(ui);
-    theme::form_row(ui, false, "Password", |ui| match (&app.lock, &app.settings.store) {
+fn password_field(
+    app: &mut Sshore,
+    ui: &mut Ui,
+    (password, show_password): (&mut String, &mut bool),
+    (alias, user, never_save): (&str, &str, bool),
+    width: f32,
+) {
+    let palette = &theme::DARK;
+    if app.writing_host() == Some(alias) {
+        let mut status = "Saving to KeePass…";
+        let edit = TextEdit::singleline(&mut status).interactive(false).text_color(palette.muted);
+        theme::text_edit(ui, edit, Some(Icon::Lock), width);
+        return;
+    }
+    match (&app.lock, &app.settings.store) {
         (Lock::Unlocked(unlocked), Some(config)) => {
             let entry =
                 unlocked.decrypted.contents.entries(&config.group).and_then(|entries| store::find_entry(entries, alias, user).map(|entry| entry.title.clone()));
+            if let Some(reason) = unlocked.decrypted.read_only() {
+                let label = if entry.is_some() { "Saved in KeePass · Read-only" } else { "KeePass · Read-only" };
+                ui.horizontal(|ui| {
+                    ui.set_height(theme::CONTROL_HEIGHT);
+                    theme::icon(ui, Icon::Lock, 15.0, palette.faint);
+                    ui.label(RichText::new(label).size(13.0).color(palette.muted));
+                }).response.on_hover_text(reason);
+                return;
+            }
             let placeholder = match &entry {
                 Some(title) => format!("Saved in KeePass entry \"{title}\"; type to replace"),
                 None => "Not saved; type it to save it in KeePass".into(),
             };
-            let edit = TextEdit::singleline(password).id_salt("edit-password").password(!*show_password).hint_text(RichText::new(placeholder).color(palette.faint));
+            let edit =
+                TextEdit::singleline(password).id_salt("edit-password").password(!*show_password).hint_text(RichText::new(placeholder).color(palette.faint));
             let toggle = if *show_password { (Icon::EyeOff, "Hide password") } else { (Icon::Eye, "Show password") };
             if theme::text_edit_with(ui, edit, None, Some(toggle), width).1 {
                 *show_password = !*show_password;
             }
         }
         _ => {
-            ui.add_space(4.0);
-            ui.label(RichText::new(app.password_status(alias, user, never_save)).color(palette.text));
+            let tip = app.password_status(alias, user, never_save);
+            let label = if app.settings.store.is_none() { "Link KeePass" } else { "Unlock KeePass" };
+            let clicked = ui
+                .horizontal(|ui| {
+                    ui.set_height(theme::CONTROL_HEIGHT);
+                    theme::icon(ui, Icon::Lock, 15.0, theme::DARK.lilac);
+                    ui.link(RichText::new(label).size(13.0)).on_hover_text(tip).clicked()
+                })
+                .inner;
+            if clicked {
+                app.show_store();
+            }
         }
+    }
+}
+
+fn column(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui, egui::Response)) {
+    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 5.0;
+        let caption = ui.label(RichText::new(label).size(13.0).color(theme::DARK.muted));
+        add(ui, caption);
     });
+}
+
+fn jump_help(ui: &mut Ui, caption: egui::Response) {
+    // Keep the label row the same height as the adjacent User field.
+    let rect = egui::Rect::from_center_size(caption.rect.right_center() + vec2(13.0, 0.0), vec2(20.0, 20.0));
+    let info = ui.interact(rect, caption.id.with("help"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let popup = egui::Popup::from_toggle_button_response(&info).width(300.0);
+    let active = popup.is_open() || info.hovered() || info.has_focus();
+    Icon::Info.paint(ui.painter(), rect.shrink(3.0), if active { theme::DARK.lilac } else { theme::DARK.faint });
+    let explain = |ui: &mut Ui| {
+        ui.set_width(300.0);
+        ui.label("A jump host proxies your SSH connection when you can’t reach the destination directly.");
+        ui.label(RichText::new("You  →  Jump host  →  Destination").font(theme::medium(14.0)).color(theme::DARK.lilac));
+    };
+    if !popup.is_open() && !info.clicked() {
+        info.on_hover_ui(explain);
+    }
+    popup.show(explain);
+}
+
+fn jump_menu(field: &egui::Response, clicked: bool, hosts: &Hosts, destination: &str, jumps: &mut String) {
+    egui::Popup::from_response(field)
+        .open_memory(clicked.then_some(egui::SetOpenCommand::Toggle))
+        .width(field.rect.width())
+        .show(|ui| {
+            ui.set_width(field.rect.width() - egui::Frame::popup(ui.style()).total_margin().sum().x);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let direct = jumps.trim().is_empty() || jumps.trim().eq_ignore_ascii_case("none");
+            ui.horizontal(|ui| {
+                theme::note(ui, if direct { "Choose a jump host" } else { "Add a jump host" }, theme::DARK.muted);
+                if !direct {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.link("Clear").clicked() {
+                            jumps.clear();
+                        }
+                    });
+                }
+            });
+            egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                for host in hosts.hosts() {
+                    let name = host.alias();
+                    if name.eq_ignore_ascii_case(destination) || name.eq_ignore_ascii_case("none") || name.contains([',', '@', ':']) || !edit::is_jump_list(name)
+                        || jumps.split(',').any(|hop| hop.trim().eq_ignore_ascii_case(name))
+                    {
+                        continue;
+                    }
+                    let row = egui::Button::selectable(false, name).truncate();
+                    if ui.add_sized([ui.available_width(), 30.0], row).clicked() {
+                        if direct {
+                            jumps.clear();
+                        } else if !jumps.trim_end().ends_with(',') {
+                            jumps.push(',');
+                        }
+                        jumps.push_str(name);
+                        return;
+                    }
+                }
+            });
+            if ui.link("Enter manually").clicked() {
+                field.request_focus();
+            }
+        });
 }
 
 /// What applies to `key` when the form leaves it empty, and where it comes from.
@@ -689,8 +899,12 @@ fn inherited(plan: &Plan, key: &str) -> Option<String> {
         "hostname" => effective.host_name(),
         "user" => effective.user(),
         "port" => effective.port(),
+        "proxyjump" if let Some(cmd) = effective.get("proxycommand") => return Some(format!("ProxyCommand · {}", source_label(&cmd.source))),
         _ => effective.get(key)?.text(),
     };
+    if key == "port" && effective.get(key).is_none() {
+        return Some(value);
+    }
     let source = effective.get(key).map_or(Source::Default, |value| value.source.clone());
     Some(format!("{value} · {}", source_label(&source)))
 }
@@ -703,7 +917,7 @@ fn inherited_keys(plan: &Plan) -> String {
 /// Under a field: that another block's value wins over the one entered, and what conditions
 /// may set.
 fn value_notes(ui: &mut Ui, plan: &Plan, key: &str, set_here: bool) {
-    let palette = theme::palette(ui);
+    let palette = &theme::DARK;
     let effective = &plan.effective;
     let winner = match key {
         // a ProxyCommand found first excludes ProxyJump

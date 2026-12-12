@@ -113,9 +113,13 @@ pub(crate) fn located(path: &Path, problem: Problem) -> Problem {
     Problem { message: format!("{at}: {}", problem.message), ..problem }
 }
 
+pub(crate) fn problem_alerts(problems: &[Problem]) -> Vec<theme::Alert> {
+    problems.iter().map(|p| theme::Alert { message: p.message.clone(), fatal: p.fatal }).collect()
+}
+
 /// Problems in red (ssh refuses the config) or amber (a likely mistake).
 pub(crate) fn problem_notes(ui: &mut Ui, problems: &[Problem]) {
-    let palette = theme::palette(ui);
+    let palette = &theme::DARK;
     for problem in problems {
         theme::note(ui, &problem.message, if problem.fatal { palette.danger } else { palette.warning });
     }
@@ -163,11 +167,14 @@ impl Sshore {
     }
 
     fn finish_saving(&mut self, saved: Saved) {
-        self.page = None;
+        let previous = self.page.take();
         self.selected = None;
         self.reload_quietly();
         if let Some(selection) = saved.select {
             self.select(selection);
+            if let (Some(Page::File(before)), Some(Page::File(after))) = (previous, &mut self.page) {
+                after.restore_expanded(&before);
+            }
         }
     }
 }
