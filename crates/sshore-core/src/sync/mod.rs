@@ -3,7 +3,7 @@
 mod merge;
 
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -64,23 +64,10 @@ struct State {
     base: Option<String>,
 }
 
-fn atomic(path: &Path, bytes: &[u8], new: bool) -> io::Result<()> {
-    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut temp = tempfile::Builder::new().prefix(".sshore-").tempfile_in(dir)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    if new {
-        temp.persist_noclobber(path).map_err(|e| e.error)?;
-    } else {
-        temp.persist(path).map_err(|e| e.error)?;
-    }
-    paths::sync_directory(dir)
-}
-
 impl State {
     fn save(&self, path: &Path) -> Result<(), String> {
         let text = toml::to_string(self).map_err(|e| e.to_string())?;
-        atomic(path, text.as_bytes(), false).map_err(|e| format!("Could not save sync state: {e}"))
+        paths::atomic(path, text.as_bytes(), false).map_err(|e| format!("Could not save sync state: {e}"))
     }
 }
 
@@ -255,7 +242,7 @@ impl Job {
             }
             validate(&here)?;
             local.unchanged()?;
-            atomic(&path, here.as_bytes(), true).map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
+            paths::atomic(&path, here.as_bytes(), true).map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
         } else if matches!(action, Action::Create) {
             return Err(STALE.into());
         }

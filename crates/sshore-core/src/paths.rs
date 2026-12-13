@@ -1,7 +1,7 @@
 //! Platform locations.
 
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -75,46 +75,44 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
 /// Keeps `bytes`, the content of `path` before sshore changed it, in `dir`, readable only by the
 /// user, as `<name>-<hash of path>-<time>.<extension>`. The newest `keep` per file are kept.
 pub fn backup(dir: &Path, path: &Path, bytes: &[u8], extension: &str, keep: usize) -> Result<(), String> {
+    if keep == 0 {
+        return Ok(());
+    }
     let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     // files with the same name in different places keep separate backups
     let prefix = format!("{stem}-{:08x}-", fnv1a(path.to_string_lossy().as_bytes()) as u32);
-    let mut millis = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
-    // two saves within a millisecond keep both backups
-    while dir.join(format!("{prefix}{millis}.{extension}")).exists() {
-        millis += 1;
-    }
-    let target = dir.join(format!("{prefix}{millis}.{extension}"));
-    // as private as sshore's other files, whatever the shared original allows
-    let save_backup = || -> std::io::Result<()> {
+    let suffix = format!(".{extension}");
+    let save_backup = || -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(bytes)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(&target).map_err(|e| e.error)?;
-        sync_directory(dir)
-    };
-    save_backup().map_err(|err| format!("backup {}: {err}", target.display()))?;
 
-    let mut backups: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default();
-    backups.retain(|backup| {
-        let name = backup.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        name.strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(&format!(".{extension}")))
-            .is_some_and(|stamp| stamp.chars().all(|c| c.is_ascii_digit()))
-    });
-    // same-length timestamps sort numerically
-    backups.sort();
-    for old in backups.iter().rev().skip(keep) {
-        let _ = std::fs::remove_file(old);
-    }
-    Ok(())
+        // Rotation can free an earlier timestamp in the same millisecond.
+        // Always advance past the newest copy, even if the clock went back.
+        let mut previous = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(stamp) = name.to_string_lossy().strip_prefix(&prefix).and_then(|s| s.strip_suffix(&suffix))
+                && stamp.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(time) = stamp.parse::<u128>()
+            {
+                previous.push((time, entry.path()));
+            }
+        }
+        previous.sort_unstable();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let stamp = previous.last().map_or(now, |(t, _)| now.max(t.saturating_add(1)));
+        atomic(&dir.join(format!("{prefix}{stamp}{suffix}")), bytes, true)?;
+        for (_, old) in previous.iter().rev().skip(keep - 1) {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
+    };
+    save_backup().map_err(|err| format!("backup of {} in {}: {err}", path.display(), dir.display()))
 }
 
 /// A stable hash for backup names.
@@ -187,6 +185,20 @@ pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+/// Publish a private file atomically. With new=true a racing creator wins.
+pub(crate) fn atomic(path: &Path, bytes: &[u8], new: bool) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut temp = tempfile::Builder::new().prefix(".sshore-").tempfile_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    if new {
+        temp.persist_noclobber(path).map_err(|e| e.error)?;
+    } else {
+        temp.persist(path).map_err(|e| e.error)?;
+    }
+    sync_directory(dir)
 }
 
 /// Stage a complete file in the same directory. Check the original as late as

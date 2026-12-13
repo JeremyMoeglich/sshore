@@ -139,6 +139,16 @@ fn missing_target_never_recreated_and_failed_publish_keeps_base() {
 #[test]
 fn pause_relink_disconnect_and_stale_jobs() {
     let pair = Pair::linked();
+    let (state, lock) = state_path(pair.dir.path(), &pair.local).unwrap();
+    drop(lock);
+    let saved: State = toml::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(saved.base.as_deref(), Some(BASE));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&state).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(state.parent().unwrap()).unwrap().permissions().mode() & 0o077, 0);
+    }
     let job = pair.job();
     assert!(matches!(pair.run(Action::Pause(true)).unwrap(), Status::Paused));
     fs::write(&pair.shared, "").unwrap();
@@ -151,6 +161,8 @@ fn pause_relink_disconnect_and_stale_jobs() {
     let Status::Review(r) = pair.check() else { panic!() };
     assert!(r.base.is_none());
     assert!(matches!(pair.run(Action::Disconnect).unwrap(), Status::Unlinked));
+    assert!(!state.exists());
+    assert_eq!(fs::metadata(state.with_extension("lock")).unwrap().len(), 0);
     assert_eq!(fs::read_to_string(&pair.local).unwrap(), BASE);
     assert_eq!(fs::read_to_string(&pair.shared).unwrap(), "");
     assert_eq!(fs::read_to_string(&next).unwrap(), BASE.replace("22", "2200"));
