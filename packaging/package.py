@@ -57,7 +57,7 @@ def macos(app):
     exe = contents / "MacOS/sshore"
     run("lipo", "-create", "target/x86_64-apple-darwin/release/sshore",
         "target/aarch64-apple-darwin/release/sshore", "-output", exe)
-    run("lipo", "-verify_arch", "arm64", "x86_64", exe)
+    run("lipo", exe, "-verify_arch", "arm64", "x86_64")
     icons = stage / "sshore.iconset"
     icons.mkdir()
     for size in (16, 32, 128, 256, 512):

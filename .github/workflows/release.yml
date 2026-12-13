@@ -39,9 +39,12 @@ jobs:
           brew install librsvg
           rustup target add x86_64-apple-darwin
           cargo build --locked --release --target x86_64-apple-darwin --target aarch64-apple-darwin
+          cargo test --locked --workspace --release --target aarch64-apple-darwin
       - if: runner.os != 'macOS'
-        run: cargo build --locked --release
-      - run: cargo test --locked --workspace --release
+        shell: bash
+        run: |
+          cargo build --locked --release
+          cargo test --locked --workspace --release
       - name: Assemble and verify native package
         shell: bash
         run: python packaging/package.py "$TAG"
