@@ -46,6 +46,10 @@ cargo test --locked --workspace
 
 The executable is in `target/release`. To try the GUI from the checkout, use `cargo run --locked --release`.
 
+## Releases
+
+A manual run of the [Release workflow](https://github.com/JeremyMoeglich/sshore/actions/workflows/release.yml) packages and tests all platforms without publishing. Pushing a tag matching the workspace version, such as `v0.1.0`, publishes the five downloads and `SHA256SUMS` after verification. No signing accounts are required.
+
 ## License
 
 sshore is licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. [Vendored libraries](vendor/README.md), [Adwaita Sans](crates/sshore/assets/AdwaitaSans-LICENSE.txt), [Hack](crates/sshore/assets/Hack-LICENSE.txt) and [Lucide icons](crates/sshore/assets/icons/LICENSE) retain their own licenses.
