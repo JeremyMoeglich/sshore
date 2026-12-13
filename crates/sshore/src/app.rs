@@ -91,6 +91,7 @@ pub(crate) struct Unlocked {
 
 /// Results of work done off the UI thread, applied at the next frame.
 pub(crate) enum Done {
+    Storage(std::io::Result<()>),
     Store { job: u64, config: StoreConfig, lease: Lease, opened: Result<Decrypted, String> },
     Keyring(unlock::ResultOf),
     HandedOver { generation: u64, alias: String, handoff: Result<askpass::Handoff, String> },
@@ -147,6 +148,7 @@ struct SettingsDialog {
 }
 
 pub(crate) struct Sshore {
+    storage_started: bool,
     hosts: Hosts,
     pub(crate) sync: sync::Manager,
     pub(crate) settings: Settings,
@@ -189,6 +191,7 @@ impl Sshore {
         let (sender, done) = mpsc::channel();
         let settings = Settings::load();
         let mut this = Self {
+            storage_started: false,
             hosts: Hosts::load(),
             sync: sync::Manager::default(),
             index: settings.store.as_ref().and_then(Index::load),
@@ -233,6 +236,11 @@ impl Sshore {
 
     fn apply(&mut self, done: Done) {
         match done {
+            Done::Storage(result) => {
+                if let Err(error) = result {
+                    self.error(format!("Could not initialize sshore files. {error}"));
+                }
+            }
             Done::Sync(sync::Done::Picked(id, path)) => {
                 if let Some(Dialog::Sync(dialog)) = &mut self.dialog {
                     dialog.picked(id, path);
@@ -1282,6 +1290,10 @@ impl egui_software_backend::App for Sshore {
             self.reload_quietly();
         }
         if ctx.cumulative_pass_nr() > 0 {
+            if !self.storage_started {
+                self.storage_started = true;
+                self.worker.spawn(|| Done::Storage(Settings::initialize().and_then(|_| store::migrate_backup_dir())));
+            }
             let reviewing = match &self.dialog {
                 Some(Dialog::Sync(dialog)) => Some(dialog.path.clone()),
                 _ => None,

@@ -161,8 +161,8 @@ edited entries. This checks the serialized file with the cached T. It does
 **not** independently rederive T from the master credentials. Tests therefore
 also reopen written data through the ordinary reader.
 
-The store syncs an encrypted backup and stages the verified replacement in a
-unique file in the database directory. It applies the file permissions and
+With backups enabled, the store syncs the encrypted original first. It stages
+the verified replacement in a unique file in the database directory. It applies the file permissions and
 syncs the staged file. It compares the original bytes with the live file one
 last time. A mismatch discards the staged file and retries the merge with
 the same initial expectations, up to three attempts total. On a match, it
@@ -172,3 +172,17 @@ replacement means the new file is visible but crash durability is unconfirmed.
 The lock covers all of these steps. An external writer such as KeePassXC can
 still change the file between the final comparison and replacement. Independent
 copies synchronized between machines do not share an OS lock either.
+
+## Recovery copies
+
+An atomic replacement protects against a partial write. A complete, valid
+KDBX can still contain an unintended edit or lose metadata the writer does
+not model. The previous file is useful for recovering those details. By
+default sshore keeps one pre-write copy per database in `keepass-backups/`,
+limiting the number of historical snapshots copied to this machine.
+
+Each copy contains the entire encrypted database, including other groups.
+Changing credentials or deleting entries in the live file cannot change an
+old copy. Set the top-level `keepass_backups` count in `settings.toml` to zero
+to disable new copies. That does not delete existing backups. With a positive
+count, rotation runs after the new backup has been written successfully.

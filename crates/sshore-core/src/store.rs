@@ -3,7 +3,7 @@
 //!
 //! The database is often shared by a team, so writing is careful: it re-reads the file right
 //! before changing it, edits only the affected entries (keeping previous passwords in their
-//! history), checks that the result opens again, keeps a backup copy of the
+//! history), checks that the result opens again, optionally backs up the
 //! previous file in sshore's data directory, and replaces the file atomically. KDBX 4.0 and 4.1 files
 //! keep their original format. Other versions are read-only.
 
@@ -186,7 +186,7 @@ impl Decrypted {
     /// Return the verified database so the editor never needs a second refresh.
     pub fn save_host(&self, config: &StoreConfig, old: Option<&str>, alias: &str, password: Option<(&str, &str)>) -> Result<Self, String> {
         let edit = HostChange { old, alias, password };
-        edit.write_checked(&backup_dir()?, config, &self.access, Expected::Editor(&self.database)).map(|(_, opened)| opened)
+        edit.write_checked(&Backups::load()?, config, &self.access, Expected::Editor(&self.database)).map(|(_, opened)| opened)
     }
 }
 
@@ -217,7 +217,7 @@ impl WriteAccess {
         &self, config: &StoreConfig, alias: &str, user: &str, password: &str, expected: Expected<'_>,
     ) -> Result<(String, Decrypted), String> {
         let edit = HostChange { old: None, alias, password: Some((user, password)) };
-        let (title, updated) = edit.write_checked(&backup_dir()?, config, self, expected)?;
+        let (title, updated) = edit.write_checked(&Backups::load()?, config, self, expected)?;
         Ok((title.ok_or("no KeePass entry was saved")?, updated))
     }
 }
@@ -318,8 +318,63 @@ fn find_group(database: &Database, path: &[String]) -> Option<GroupId> {
     Some(current.id())
 }
 
-fn backup_dir() -> Result<PathBuf, String> {
-    Ok(paths::data_dir().ok_or("no data directory for the backup")?.join("backups"))
+struct Backups {
+    dir: PathBuf,
+    keep: usize,
+}
+
+impl Backups {
+    fn load() -> Result<Self, String> {
+        // Both GUI and terminal writers honor the current file, including a
+        // change to zero while unlocked. A parse error must not enable copies.
+        let settings = crate::settings::Settings::read().map_err(|e| format!("Cannot read backup settings: {e}"))?;
+        let data = paths::data_dir().ok_or("no data directory for the backup")?;
+        Self::new(&data, settings.keepass_backups).map_err(|e| e.to_string())
+    }
+
+    fn new(data: &Path, keep: usize) -> std::io::Result<Self> {
+        let dir = data.join("keepass-backups");
+        migrate_backups(data, &dir)?;
+        Ok(Self { dir, keep })
+    }
+
+    fn save(&self, path: &Path, original: &[u8]) -> Result<(), String> {
+        paths::backup(&self.dir, path, original, "kdbx", self.keep)
+    }
+}
+
+/// Move only the old sshore backup directory. Never replace another
+/// directory, follow a symlink, or move unrelated files alongside it.
+pub fn migrate_backup_dir() -> std::io::Result<()> {
+    if let Some(data) = paths::data_dir() {
+        migrate_backups(&data, &data.join("keepass-backups"))?;
+    }
+    Ok(())
+}
+
+fn migrate_backups(data: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::{fs, io};
+    let old = data.join("backups");
+    match old.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        _ => {}
+    }
+    if dir.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&old)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || entry.path().extension().is_none_or(|ext| ext != "kdbx") {
+            return Ok(());
+        }
+    }
+    match fs::rename(&old, dir) {
+        Ok(()) => paths::sync_directory(data),
+        Err(_) if dir.is_dir() && !old.exists() => Ok(()), // another window moved it
+        Err(e) => Err(e),
+    }
 }
 
 /// Bind a terminal save to the original database and group even when the
@@ -370,12 +425,12 @@ impl HostChange<'_> {
     }
 
     #[cfg(test)]
-    fn write(&self, backups: &Path, config: &StoreConfig, opened: &WriteAccess) -> Result<(Option<String>, Decrypted), String> {
+    fn write(&self, backups: &Backups, config: &StoreConfig, opened: &WriteAccess) -> Result<(Option<String>, Decrypted), String> {
         self.write_checked(backups, config, opened, Expected::Any)
     }
 
     fn write_checked(
-        &self, backups: &Path, config: &StoreConfig, opened: &WriteAccess, expected: Expected<'_>,
+        &self, backups: &Backups, config: &StoreConfig, opened: &WriteAccess, expected: Expected<'_>,
     ) -> Result<(Option<String>, Decrypted), String> {
         let path = &opened.path;
         let _lock = paths::lock_database(path)?;
@@ -386,7 +441,7 @@ impl HostChange<'_> {
             let original = paths::read(path)?;
             let Prepared { title, updated, bytes } = self.merge(config, opened, expected, &original)?;
             if let Some(bytes) = bytes {
-                paths::backup(backups, path, &original, "kdbx", 5)?;
+                backups.save(path, &original)?;
                 if !paths::try_replace(path, &bytes, &original)? {
                     continue;
                 }
@@ -654,7 +709,7 @@ mod tests {
     fn refresh_and_three_way_merge_keep_concurrent_edits_and_reject_password_conflicts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("team.kdbx");
-        let backups = dir.path().join("backups");
+        let backups = Backups::new(dir.path(), 1).unwrap();
         let key = StoreKey::new("test", None).unwrap();
         let mut db = Database::new();
         db.config.kdf_config = keepass::config::KdfConfig::Aes { rounds: 10 };
@@ -709,10 +764,34 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_backups_migrate_and_rotate_only_on_a_new_backup() {
+        let data = tempfile::tempdir().unwrap();
+        let old = data.path().join("backups");
+        let path = data.path().join("test.kdbx");
+        paths::backup(&old, &path, b"old", "kdbx", 5).unwrap();
+        let disabled = Backups::new(data.path(), 0).unwrap();
+        let saved = || {
+            std::fs::read_dir(data.path().join("keepass-backups")).unwrap().map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect::<Vec<_>>()
+        };
+        assert!(!old.exists());
+        disabled.save(&path, b"disabled").unwrap();
+        assert_eq!(saved(), [b"old"]);
+        let policy = Backups::new(data.path(), crate::settings::Settings::default().keepass_backups).unwrap();
+        policy.save(&path, b"before").unwrap();
+        policy.save(&path, b"latest").unwrap();
+        assert_eq!(saved(), [b"latest"]);
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("other.kdbx"), b"keep").unwrap();
+        Backups::new(data.path(), 1).unwrap();
+        assert_eq!(saved(), [b"latest"]);
+        assert_eq!(std::fs::read(old.join("other.kdbx")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn simultaneous_writers_preserve_distinct_entries_and_reject_stale_consent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared.kdbx");
-        let backups = dir.path().join("backups");
+        let backups = Backups::new(dir.path(), 5).unwrap();
         let key = StoreKey::new("test", None).unwrap();
         let mut db = Database::new();
         db.config.kdf_config = keepass::config::KdfConfig::Aes { rounds: 10 };
@@ -734,7 +813,7 @@ mod tests {
         let db = Database::parse(&latest, key.database_key()).unwrap();
         assert_eq!(db.num_entries(), 4);
         let mut counts = Vec::new();
-        for backup in std::fs::read_dir(&backups).unwrap() {
+        for backup in std::fs::read_dir(&backups.dir).unwrap() {
             let bytes = paths::read(&backup.unwrap().path()).unwrap();
             counts.push(Database::parse(&bytes, key.database_key()).unwrap().num_entries());
         }
@@ -787,7 +866,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let config = StoreConfig { database: path.clone(), keyfile: None, group: vec!["SSH".into()] };
 
-        let backups = dir.join("backups");
+        let backups = Backups::new(&dir, 5).unwrap();
         let session = Decrypted::open(&path, &key).unwrap();
         let save = |user, password, cached: &Decrypted| {
             HostChange { old: None, alias: "nas", password: Some((user, password)) }.write(&backups, &config, &cached.access).unwrap()
@@ -799,7 +878,7 @@ mod tests {
         // another user on the same alias gets its own entry
         let (third, stale) = save("root", "third", &cached);
         assert_eq!(third.as_deref(), Some("root@nas"));
-        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(&backups.dir).unwrap().count(), 3);
 
         let opened = Database::open(&mut File::open(&path).unwrap(), key.database_key()).unwrap();
         assert_eq!(password(&opened, &config, "nas", "admin").unwrap().1.as_str(), "second");
@@ -823,7 +902,7 @@ mod tests {
         let (_, updated) = edit.write(&backups, &config, &stale.access).unwrap();
         let committed = paths::read(&path).unwrap();
         assert!(updated.access.update.as_ref().unwrap().verify(&committed).is_ok());
-        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 5);
+        assert_eq!(std::fs::read_dir(&backups.dir).unwrap().count(), 5);
         let no_match = HostChange { old: Some("absent"), alias: "other", password: None };
         no_match.write(&backups, &config, &updated.access).unwrap();
         assert_eq!(committed, paths::read(&path).unwrap());
