@@ -1,5 +1,5 @@
 mod app;
-mod completions;
+mod cli;
 mod file_page;
 mod group_picker;
 mod host_page;
@@ -10,14 +10,15 @@ mod store_dialog;
 mod sync;
 mod theme;
 
-use sshore_core::{askpass, ssh};
+use sshore_core::askpass;
 
 const HELP: &str = "\
-Usage: sshore [--wait | connect <alias> | --completions <shell>]
+Usage: sshore [--wait | list | connect <alias> | --completions <shell>]
 
   sshore                         Open or bring forward the window, then return
   sshore --wait                  Run a separate window in the foreground
-  sshore connect <alias>         Connect in this terminal
+  sshore list                    List configured SSH aliases, one per line
+  sshore connect <alias>         Connect to a configured alias in this terminal
   sshore --completions <shell>   Print a script for bash, zsh, fish or powershell
   -h, --help                     Show this help
   -V, --version                  Show the version";
@@ -33,10 +34,15 @@ fn main() {
         [flag] if flag == "--gui" => launch::gui(true),
         [flag] if matches!(flag.as_str(), "-h" | "--help") => println!("{HELP}"),
         [flag] if matches!(flag.as_str(), "-V" | "--version") => println!("sshore {}", env!("CARGO_PKG_VERSION")),
-        [flag, shell] if flag == "--completions" => completions::print(shell),
-        [command, alias] if command == "connect" => std::process::exit(ssh::connect(alias, None)),
+        [flag, shell] if flag == "--completions" => cli::completions(shell),
+        [command] if command == "list" => std::process::exit(cli::list()),
+        [command] if command == "connect" => {
+            eprintln!("usage: sshore connect <alias>\nRun `sshore list` to see configured aliases.");
+            std::process::exit(2);
+        }
+        [command, alias] if command == "connect" => std::process::exit(cli::connect(alias, None)),
         [command, flag, token, alias] if command == "connect" && flag == "--handover" => {
-            std::process::exit(ssh::connect(alias, Some(token)))
+            std::process::exit(cli::connect(alias, Some(token)))
         }
         _ => {
             eprintln!("{HELP}");

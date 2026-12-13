@@ -2,10 +2,10 @@ Register-ArgumentCompleter -Native -CommandName sshore, sshore.exe -ScriptBlock 
     param($wordToComplete, $commandAst, $cursorPosition)
     $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $cursorPosition })
     $choices = if ($before.Count -eq 1) {
-        'connect', '--wait', '--completions', '--help', '--version'
+        'connect', 'list', '--wait', '--completions', '--help', '--version'
     } elseif ($before.Count -eq 2) {
         switch ($before[1].Extent.Text) {
-            'connect'       { sshore --completions --aliases }
+            'connect'       { sshore list 2>$null }
             '--completions' { 'bash', 'zsh', 'fish', 'powershell' }
         }
     }

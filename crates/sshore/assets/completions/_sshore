@@ -2,12 +2,12 @@
 
 _sshore() {
     if (( CURRENT == 2 )); then
-        compadd -- connect --wait --completions --help --version
+        compadd -- connect list --wait --completions --help --version
     elif (( CURRENT == 3 )); then
         case $words[2] in
             connect)
                 local -a hosts
-                hosts=("${(@f)$(command sshore --completions --aliases)}")
+                hosts=("${(@f)$(command sshore list 2>/dev/null)}")
                 compadd -a hosts
                 ;;
             --completions) compadd -- bash zsh fish powershell ;;
