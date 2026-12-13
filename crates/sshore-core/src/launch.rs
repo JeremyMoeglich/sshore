@@ -134,6 +134,15 @@ fn platform_terminal(cmd: &[OsString]) -> Result<Command, String> {
         ]
         .map(String::from),
     );
+    // Finder launches with a minimal PATH. Use the terminal's executable so
+    // arguments go straight to the child without entering shell history.
+    #[cfg(target_os = "macos")]
+    candidates.extend([
+        "/Applications/kitty.app/Contents/MacOS/kitty",
+        "/Applications/WezTerm.app/Contents/MacOS/wezterm",
+        "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+        "/Applications/Alacritty.app/Contents/MacOS/alacritty",
+    ].map(String::from));
     for candidate in &candidates {
         let Some(path) = find_in_path(candidate) else { continue };
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
