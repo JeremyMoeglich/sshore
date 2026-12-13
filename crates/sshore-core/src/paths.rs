@@ -274,7 +274,9 @@ mod tests {
         replace(&db, b"after", b"before").unwrap();
         assert!(matches!(peer.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(guard);
-        peer.try_lock().unwrap();
+        // A concurrent test spawning ssh may briefly hold an inherited
+        // descriptor until exec. Exercise the same bounded wait as a writer.
+        lock_for(&peer, std::time::Duration::from_secs(2)).unwrap();
         assert_eq!(std::fs::metadata(sidecar).unwrap().len(), 0);
         assert_eq!(read(&unrelated).unwrap(), b"other protocol");
     }

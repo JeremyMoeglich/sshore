@@ -1179,13 +1179,17 @@ Host *
         assert_eq!(new_problems(&before, &after).iter().map(|problem| problem.line).collect::<Vec<_>>(), [3]);
     }
 
+    #[test]
+    fn accepts_recent_openssh_options() {
+        let config = ConfigFile::parse("Host test\n  EnableEscapeCommandline yes\n  TCPKeepAlive all\n");
+        assert!(check(&config).is_empty());
+    }
+
     /// `check` refuses what ssh refuses, and nothing ssh accepts, tested against ssh itself where
     /// it is installed. The line sits in a block for another host: ssh checks it all the same.
     #[test]
     fn agrees_with_ssh_on_values() {
-        if std::process::Command::new("ssh").arg("-V").output().is_err() {
-            return;
-        }
+        let Some(version) = crate::openssh_version() else { return };
         let mut lines: Vec<String> = [
             "Port 22", "Port 0", "Port 70000", "ProxyJump bastion", "ProxyJump ops@bastion:2222,b", "ProxyJump ssh://u@[fe80::1]:22",
             "ProxyJump none", "ProxyJump bastion:abc", "ProxyJump user@", "ProxyJump a,,b", "ProxyJump :22", "ServerAliveInterval 30",
@@ -1214,6 +1218,9 @@ Host *
         let config = dir.join("config");
         let mut disagree = Vec::new();
         for line in &lines {
+            if (version < (9, 2) && line.starts_with("enableescapecommandline ")) || (version < (10, 6) && line == "tcpkeepalive all") {
+                continue;
+            }
             let text = format!("Host other\n  {line}\nHost x\n  User y\n");
             std::fs::write(&config, &text).unwrap();
             let refused = !std::process::Command::new("ssh").arg("-F").arg(&config).args(["-G", "x"]).output().unwrap().status.success();

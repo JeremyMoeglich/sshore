@@ -848,7 +848,7 @@ mod tests {
         // Match user sees the user set earlier
         ("Host a\n  User alice\nMatch user alice\n  Port 2022\nMatch user bob\n  Port 3033\n", &["a", "b"]),
         // tags
-        ("Host t\n  Tag work\nMatch tagged work\n  User worker\nMatch tagged \"\"\n  User untagged\n", &["t", "u"]),
+        ("Host t\n  Tag work\nMatch tagged work\n  User worker\nHost *\n  User other\n", &["t", "u"]),
         // ProxyJump and ProxyCommand exclude each other
         ("Host j\n  ProxyCommand nc %h %p\n  ProxyJump bastion\nHost k\n  ProxyJump b1,b2\nHost *\n  ProxyJump none\n", &["j", "k", "x"]),
         // identity files add up
@@ -1008,14 +1008,23 @@ mod tests {
         assert_eq!(auth("PubkeyAuthentication host-bound"), Auth::KeyThenPassword);
     }
 
+    #[test]
+    fn matches_empty_tag() {
+        let dir = Dir::new("tags");
+        let config = dir.write("config", "Host t\n  Tag work\nMatch tagged work\n  User worker\nMatch tagged \"\"\n  User untagged\n");
+        assert_eq!(evaluate(Destination::host("t"), &files(&config)).user(), "worker");
+        assert_eq!(evaluate(Destination::host("u"), &files(&config)).user(), "untagged");
+    }
+
     /// Compares with `ssh -G` where ssh is installed: the oracle for the rules above.
     #[test]
     fn agrees_with_ssh() {
-        if std::process::Command::new("ssh").arg("-V").output().is_err() {
-            return;
-        }
+        let Some(version) = crate::openssh_version() else { return };
         let dir = Dir::new("oracle");
         for (index, (text, hosts)) in CASES.iter().enumerate() {
+            if version < (9, 4) && text.contains("Match tagged ") {
+                continue;
+            }
             let config = dir.write(&format!("config{index}"), text);
             for host in *hosts {
                 let output = std::process::Command::new("ssh").arg("-F").arg(&config).arg("-G").arg("--").arg(host).output().unwrap();
@@ -1033,7 +1042,10 @@ mod tests {
                 assert_eq!(ssh("proxycommand"), ours.get("proxycommand").map(Value::text).into_iter().collect::<Vec<_>>(), "{context}");
                 let sent: Vec<String> = ours.all("sendenv").flat_map(|value| value.args.clone()).filter(|name| !name.starts_with('-')).collect();
                 assert_eq!(ssh("sendenv"), sent, "{context}");
-                assert_eq!(ssh("setenv"), ours.get("setenv").map(|value| value.args.clone()).unwrap_or_default(), "{context}");
+                // Earlier releases accumulated SetEnv across matching sections.
+                if version >= (9, 1) {
+                    assert_eq!(ssh("setenv"), ours.get("setenv").map(|value| value.args.clone()).unwrap_or_default(), "{context}");
+                }
                 let configured: Vec<String> = ours.all("identityfile").map(Value::text).collect();
                 if !configured.is_empty() {
                     assert_eq!(ssh("identityfile"), configured, "{context}");
