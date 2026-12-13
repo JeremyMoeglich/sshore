@@ -2,7 +2,7 @@
 use std::io::{self, Write};
 
 use sshore_core::hosts::{Host, Hosts};
-use sshore_core::ssh;
+use sshore_core::{ssh, store};
 
 pub fn completions(shell: &str) {
     let script = match shell {
@@ -49,6 +49,9 @@ pub fn connect(alias: &str, handover: Option<&str>) -> i32 {
     let hosts = Hosts::load();
     if aliases(&hosts).any(|name| name == alias) {
         drop(hosts);
+        if let Err(error) = store::remove_legacy_index() {
+            eprintln!("sshore: {error}");
+        }
         return ssh::connect(alias, handover);
     }
     if !hosts.errors().is_empty() {

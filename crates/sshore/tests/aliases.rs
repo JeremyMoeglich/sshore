@@ -50,3 +50,31 @@ fn exact_alias_goes_to_ssh_unchanged() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"-- DB-01\n");
 }
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn connect_removes_only_the_obsolete_keepass_index() {
+    let (home, mut cli) = fixture();
+    fs::write(home.path().join(".ssh/config"), "Host web\n").unwrap();
+    let data = home.path().join("data/sshore");
+    fs::create_dir_all(&data).unwrap();
+    let index = data.join("store-index.toml");
+    let other = data.join("never-save");
+    fs::write(&index, b"old cache").unwrap();
+    fs::write(&other, b"me@web").unwrap();
+    cli.env("XDG_DATA_HOME", home.path().join("data")).args(["connect", "web"]);
+    for _ in 0..2 {
+        let out = cli.output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        assert!(!index.exists());
+        assert_eq!(fs::read(&other).unwrap(), b"me@web");
+    }
+
+    // An unexpected directory must survive, and cleanup errors must be visible.
+    fs::create_dir(&index).unwrap();
+    let out = cli.output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("store-index.toml"));
+    assert!(index.is_dir());
+}

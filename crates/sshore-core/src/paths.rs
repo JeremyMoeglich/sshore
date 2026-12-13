@@ -21,7 +21,7 @@ pub fn settings_dir() -> Option<PathBuf> {
     base.map(|base| base.join("sshore"))
 }
 
-/// Where sshore keeps data it writes itself: database backups, the store index.
+/// Where sshore keeps backups, sync state and terminal save preferences.
 pub fn data_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)

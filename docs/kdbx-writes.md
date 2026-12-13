@@ -69,7 +69,7 @@ There are real costs to our choice.
 
 [The update API](../vendor/keepass/src/format/kdbx4/update.rs) returns an opaque
 key only after successful authentication and parsing. The cache is process-local.
-It never goes into the keyring, handover, index or backups. The last owner
+It never goes into the keyring, handover or backups. The last owner
 zeroizes its stored KDF output on drop. A write already running can retain its
 own reference until it finishes. Its result cannot unlock a locked UI.
 
@@ -124,8 +124,8 @@ While unlocked, sshore watches the database's parent directory so the watch
 survives atomic replacement. It coalesces events for 100 ms and also checks
 every 30 seconds in case a filesystem misses notifications. A worker compares
 the SHA-256 digest of the encrypted file with the exact bytes used for the
-current view. A password-only change can leave the entry index, length and
-timestamp unchanged. A different digest triggers an authenticated read. A
+current view. A password-only change can leave titles, usernames, file length
+and timestamp unchanged. A different digest triggers an authenticated read. A
 matching digest is only a way to skip idle refresh work. Saves always reread
 and authenticate the current file.
 

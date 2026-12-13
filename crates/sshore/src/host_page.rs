@@ -12,7 +12,7 @@ use sshore_core::config::{Block, ConfigFile};
 use sshore_core::edit::{self, AuthChoice, HostEdit, Loaded, Problem};
 use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source, Value};
 use sshore_core::hosts::Hosts;
-use sshore_core::store::{self, never_save};
+use sshore_core::store;
 
 use crate::app::{Lock, Selection, Sshore, display_path, source_label};
 use crate::icons::Icon;
@@ -45,8 +45,6 @@ pub(crate) struct HostPage {
     password_conflict: bool,
     /// Give the host its own `Host` line instead of the one it shares.
     alone: bool,
-    /// The user chose never to save this host's password.
-    never_save: bool,
     plan: Result<Plan, String>,
     /// The last plan without an error, shown while the form has one.
     last_plan: Option<Plan>,
@@ -172,16 +170,12 @@ impl HostPage {
             show_password: false,
             password_conflict: false,
             alone: false,
-            never_save: false,
             plan: Err(String::new()),
             last_plan: None,
             planned: None,
             delete_armed: false,
         };
         page.refresh(hosts);
-        if let (Some((alias, _)), Some(plan)) = (&page.existing, page.shown()) {
-            page.never_save = never_save::contains(alias, &plan.effective.user());
-        }
         page
     }
 
@@ -454,12 +448,6 @@ impl HostPage {
             && (rename.is_some() || !password.is_empty())
         {
             app.write_store(config, unlocked.decrypted.clone(), rename, alias.clone(), user, password);
-        } else if let Some(old) = &rename
-            && app.settings.store.as_ref().is_some_and(|config| {
-                store::Index::load(config).is_some_and(|entries| entries.iter().any(|entry| entry.title == *old || entry.title.ends_with(&format!("@{old}"))))
-            })
-        {
-            app.error(format!("The saved password is still under \"{old}\" in KeePass. Rename that entry to \"{alias}\"."));
         }
         Ok(Saved { select: Some(Selection::Host(alias)) })
     }
@@ -540,12 +528,22 @@ impl HostPage {
         });
     }
 
-    pub(crate) fn alerts(&self) -> Vec<theme::Alert> {
+    pub(crate) fn alerts(&self, store: Option<&Lock>) -> Vec<theme::Alert> {
         let mut alerts = match &self.plan {
             Ok(plan) => {
                 let mut alerts = problem_alerts(&plan.problems);
                 if !plan.others.is_empty() {
                     alerts.push(theme::Alert { message: format!("Saving also changes {}.", plan.others.join(", ")), fatal: false });
+                }
+                if self.alias().is_some_and(|old| old != self.edit.alias.trim()) {
+                    let advice = match store {
+                        Some(Lock::Locked | Lock::Unlocking) => Some("Unlock KeePass before saving to rename matching entries too."),
+                        Some(Lock::Unlocked(db)) if db.decrypted.read_only().is_some() => Some("KeePass is read-only. Rename matching entries separately."),
+                        _ => None,
+                    };
+                    if let Some(message) = advice {
+                        alerts.push(theme::Alert { message: message.into(), fatal: false });
+                    }
                 }
                 if !plan.untouched.is_empty() {
                     let message = format!("Check these references manually. They will stay unchanged. {}", plan.untouched.join(", "));
@@ -633,7 +631,7 @@ impl HostPage {
             if let Some(plan) = plan {
                 column(ui, password_width, "Password", |ui, _| {
                     let user = plan.effective.user();
-                    password_field(app, ui, (&mut self.password, &mut self.show_password), (self.edit.alias.trim(), &user, self.never_save), password_width);
+                    password_field(app, ui, (&mut self.password, &mut self.show_password), (self.edit.alias.trim(), &user), password_width);
                 });
             }
         });
@@ -765,12 +763,12 @@ impl HostPage {
     }
 }
 
-/// The KeePass password: a field for a new one while unlocked, else where it comes from.
+/// Offer password editing while unlocked, or a link to the KeePass dialog.
 fn password_field(
     app: &mut Sshore,
     ui: &mut Ui,
     (password, show_password): (&mut String, &mut bool),
-    (alias, user, never_save): (&str, &str, bool),
+    (alias, user): (&str, &str),
     width: f32,
 ) {
     let palette = &theme::DARK;
@@ -805,8 +803,11 @@ fn password_field(
             }
         }
         _ => {
-            let tip = app.password_status(alias, user, never_save);
-            let label = if app.settings.store.is_none() { "Link KeePass" } else { "Unlock KeePass" };
+            let (label, tip) = if app.settings.store.is_none() {
+                ("Link KeePass", "Link a KeePass database to save passwords.")
+            } else {
+                ("Unlock KeePass", "Unlock KeePass to check for a saved password.")
+            };
             let clicked = ui
                 .horizontal(|ui| {
                     ui.set_height(theme::CONTROL_HEIGHT);

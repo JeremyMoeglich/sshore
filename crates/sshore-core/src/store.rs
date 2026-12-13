@@ -10,7 +10,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use keepass::db::{GroupId, fields};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError};
@@ -134,7 +133,7 @@ impl Decrypted {
     }
 
     /// Check the encrypted revision off the UI thread, including changes to just
-    /// the password that leave all index entries identical. Never trust mtime alone.
+    /// the password that leave titles and usernames unchanged. Never trust mtime alone.
     pub fn refresh(&self, path: &Path) -> Result<Option<Self>, String> {
         if canonical(path)? != self.access.path {
             return Err("The linked KeePass file changed. Reopen it before continuing.".into());
@@ -227,14 +226,13 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// An entry's title and user name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEntry {
     pub title: String,
-    #[serde(default)]
     pub username: String,
 }
 
-/// An opened database's group paths and entry names, no secrets.
+/// Group paths and entry names for the unlocked UI. Keep these in memory only.
 #[derive(Debug, Clone, Default)]
 pub struct Contents {
     /// Every group outside the recycle bin, depth first, starting with the root (`[]`), each with
@@ -340,6 +338,18 @@ impl Backups {
 
     fn save(&self, path: &Path, original: &[u8]) -> Result<(), String> {
         paths::backup(&self.dir, path, original, "kdbx", self.keep)
+    }
+}
+
+/// Older versions cached every title and username in the linked group in plaintext.
+/// Remove the cache even when the database has since been unlinked.
+pub fn remove_legacy_index() -> std::io::Result<()> {
+    let Some(data) = paths::data_dir() else { return Ok(()) };
+    let path = data.join("store-index.toml");
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(std::io::Error::new(err.kind(), format!("Could not remove the old KeePass index at {}: {err}", path.display()))),
     }
 }
 
@@ -586,64 +596,6 @@ impl HostChange<'_> {
     }
 }
 
-/// The configured group's entry names, kept outside the database so that sshore knows which
-/// hosts have a saved password while the database is locked: the app shows it, and a connection
-/// only asks to unlock the database when there is something to unlock it for.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Index {
-    database: PathBuf,
-    group: Vec<String>,
-    /// The database file's modification time when recorded; a changed file (a teammate added an
-    /// entry) makes the index unknown rather than wrong.
-    #[serde(default)]
-    modified: Option<u64>,
-    #[serde(default)]
-    entries: Vec<StoredEntry>,
-}
-
-impl Index {
-    /// Records the configured group's entries from freshly read `contents`.
-    pub fn write(config: &StoreConfig, contents: &Contents) {
-        match contents.entries(&config.group) {
-            Some(entries) => Self::save(config, entries.to_vec()),
-            None => Self::remove(),
-        }
-    }
-
-    fn save(config: &StoreConfig, entries: Vec<StoredEntry>) {
-        let Some(file) = Self::file() else { return };
-        let index = Self { database: config.database.clone(), group: config.group.clone(), modified: modified(&config.database), entries };
-        if let Ok(text) = toml::to_string(&index) {
-            let _ = paths::write_private(&file, text.as_bytes());
-        }
-    }
-
-    /// The recorded entries, if they were recorded for `config` and the database file has not
-    /// changed since.
-    pub fn load(config: &StoreConfig) -> Option<Vec<StoredEntry>> {
-        let text = std::fs::read_to_string(Self::file()?).ok()?;
-        let index: Self = toml::from_str(&text).ok()?;
-        let current = index.database == config.database && index.group == config.group && index.modified == modified(&config.database);
-        current.then_some(index.entries)
-    }
-
-    pub fn remove() {
-        if let Some(file) = Self::file() {
-            let _ = std::fs::remove_file(file);
-        }
-    }
-
-    fn file() -> Option<PathBuf> {
-        paths::data_dir().map(|dir| dir.join("store-index.toml"))
-    }
-}
-
-/// The file's modification time in milliseconds.
-fn modified(path: &Path) -> Option<u64> {
-    let time = std::fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
-    time.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
-}
-
 /// `user@alias` pairs whose passwords the user chose never to save; sshore does not offer again.
 pub mod never_save {
     use crate::paths;
@@ -748,7 +700,7 @@ mod tests {
         edit.write_checked(&backups, &config, &opened.access, expected).unwrap();
         assert_eq!(paths::read(&path).unwrap(), saved, "identical passwords should converge without another write");
 
-        // A password-only change preserves every index entry. Even a matching
+        // A password-only change preserves all titles and usernames. Even a matching
         // timestamp must not hide that change from the background refresh.
         let mut other = Database::parse(&saved, key.database_key()).unwrap();
         other.entry_mut(id).unwrap().edit(|entry| entry.set_protected(fields::PASSWORD, "theirs"));

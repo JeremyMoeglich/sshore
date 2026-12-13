@@ -139,8 +139,6 @@ impl Sshore {
         settings.save().map_err(|err| format!("Could not save settings. {err}"))?;
         self.lock();
         self.settings = settings;
-        self.index = None;
-        Index::remove();
         Ok(())
     }
 
@@ -162,9 +160,6 @@ impl Sshore {
             self.settings = settings;
         }
         if let Some(decrypted) = opened {
-            let config = self.settings.store.as_ref().expect("linked on unlock");
-            Index::write(config, &decrypted.contents);
-            self.index = Index::load(config);
             self.lock_job = self.next_job();
             self.install_store(decrypted, Lease::MemoryOnly);
         } else if old == new && old_mode == mode {

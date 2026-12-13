@@ -15,7 +15,7 @@ use sshore_core::effective::{self, Source};
 use sshore_core::handover::save::Inbox;
 use sshore_core::hosts::{Host, Hosts};
 use sshore_core::settings::Settings;
-use sshore_core::store::{self, Decrypted, Index, StoreConfig, StoreKey, StoredEntry};
+use sshore_core::store::{self, Decrypted, StoreConfig, StoreKey};
 use sshore_core::keyring::{Lease, Retention};
 use sshore_core::{askpass, handover, launch};
 
@@ -92,7 +92,7 @@ pub(crate) struct Unlocked {
 /// Results of work done off the UI thread, applied at the next frame.
 pub(crate) enum Done {
     Storage(std::io::Result<()>),
-    Store { job: u64, config: StoreConfig, lease: Lease, opened: Result<Decrypted, String> },
+    Store { job: u64, lease: Lease, opened: Result<Decrypted, String> },
     Keyring(unlock::ResultOf),
     HandedOver { generation: u64, alias: String, handoff: Result<askpass::Handoff, String> },
     SaveReady,
@@ -164,8 +164,6 @@ pub(crate) struct Sshore {
     keyring: unlock::Keyring,
     /// Passwords handed to connections that may not have started yet; dropped with the app.
     handovers: Vec<handover::Token>,
-    /// The store index: which hosts have a saved password while the database is locked.
-    index: Option<Vec<StoredEntry>>,
     pub(crate) selected: Option<Selection>,
     /// Scroll the sidebar to the selection at the next frame.
     reveal: bool,
@@ -194,7 +192,6 @@ impl Sshore {
             storage_started: false,
             hosts: Hosts::load(),
             sync: sync::Manager::default(),
-            index: settings.store.as_ref().and_then(Index::load),
             settings,
             lock: Lock::Locked,
             lock_job: 0,
@@ -248,12 +245,8 @@ impl Sshore {
             }
             Done::Sync(sync::Done::Finished(result)) => self.finish_sync(*result),
             Done::Keyring(result) => self.keyring_result(result),
-            Done::Store { job, config, lease, opened } if job == self.lock_job => match opened {
-                Ok(decrypted) => {
-                    Index::write(&config, &decrypted.contents);
-                    self.index = Index::load(&config);
-                    self.install_store(decrypted, lease);
-                }
+            Done::Store { job, lease, opened } if job == self.lock_job => match opened {
+                Ok(decrypted) => self.install_store(decrypted, lease),
                 Err(err) => {
                     self.drop_unlock();
                     self.keyring.suspended = true;
@@ -355,10 +348,8 @@ impl Sshore {
         {
             unlocked.inbox = None;
         }
-        let Some(config) = self.settings.store.clone() else { return };
         self.check_keyring();
         // A periodic check also covers filesystems that miss watch events.
-        self.index = Index::load(&config);
         self.reopen_store();
     }
 
@@ -379,8 +370,6 @@ impl Sshore {
     /// Keep the watch and outstanding return tickets across content updates.
     fn adopt_store(&mut self, decrypted: Decrypted) {
         let Some(config) = &self.settings.store else { return };
-        Index::write(config, &decrypted.contents);
-        self.index = Index::load(config);
         if let Lock::Unlocked(unlocked) = &mut self.lock {
             if let Some(Page::Host(host)) = &mut self.page {
                 host.store_changed(config, &unlocked.decrypted, &decrypted);
@@ -399,7 +388,7 @@ impl Sshore {
         self.lock_job = job;
         self.worker.spawn(move || {
             let opened = Decrypted::open(&config.database, &key);
-            Done::Store { job, config, lease, opened }
+            Done::Store { job, lease, opened }
         });
     }
 
@@ -712,7 +701,6 @@ impl Sshore {
                 self.errors.push(err.clone());
             }
         }
-        self.index = self.settings.store.as_ref().and_then(Index::load);
         self.reopen_store();
         if self.page.as_ref().is_some_and(Page::changed) {
             return;
@@ -992,7 +980,7 @@ impl Sshore {
                     match page {
                         Page::Host(host) => {
                             let open = host.breadcrumb(ui, &self.hosts);
-                            theme::alerts(ui, &host.alerts());
+                            theme::alerts(ui, &host.alerts(self.settings.store.as_ref().map(|_| &self.lock)));
                             if let Some((path, line)) = open {
                                 self.open_in_editor(&path, Some(line));
                             }
@@ -1232,28 +1220,6 @@ impl Sshore {
             }
         });
     }
-
-    /// Where the password for `user` on `alias` comes from when ssh asks for one.
-    pub(crate) fn password_status(&self, alias: &str, user: &str, never_save: bool) -> String {
-        let Some(config) = &self.settings.store else {
-            return "Typed in the terminal (link a KeePass database to save it)".into();
-        };
-        let (entries, locked) = match &self.lock {
-            Lock::Unlocked(unlocked) => match unlocked.decrypted.contents.entries(&config.group) {
-                Some(entries) => (Some(entries), false),
-                None => return format!("KeePass group {} not found", store::display_group(&config.group)),
-            },
-            _ => (self.index.as_deref(), true),
-        };
-        match entries.map(|entries| store::find_entry(entries, alias, user)) {
-            Some(Some(entry)) if locked => format!("Saved in KeePass entry \"{}\" (unlocked when connecting)", entry.title),
-            Some(Some(entry)) => format!("Saved in KeePass entry \"{}\"", entry.title),
-            Some(None) if never_save => "Typed in the terminal (not saved, by your choice)".into(),
-            Some(None) => "Typed in the terminal, which offers to save it".into(),
-            None => "Unknown while KeePass is locked".into(),
-        }
-    }
-
 }
 
 /// `config:12` and `conf.d/work.conf:3` inside `~/.ssh`, else the full path.
@@ -1292,7 +1258,10 @@ impl egui_software_backend::App for Sshore {
         if ctx.cumulative_pass_nr() > 0 {
             if !self.storage_started {
                 self.storage_started = true;
-                self.worker.spawn(|| Done::Storage(Settings::initialize().and_then(|_| store::migrate_backup_dir())));
+                self.worker.spawn(|| {
+                    let cleanup = store::remove_legacy_index();
+                    Done::Storage(cleanup.and(Settings::initialize()).and(store::migrate_backup_dir()))
+                });
             }
             let reviewing = match &self.dialog {
                 Some(Dialog::Sync(dialog)) => Some(dialog.path.clone()),
