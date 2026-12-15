@@ -10,3 +10,6 @@ version = "0.1.1"
 
 [workspace.dependencies]
 sshore-core = { path = "crates/sshore-core" }
+
+[profile.release]
+strip = "symbols"
