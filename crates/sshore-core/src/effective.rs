@@ -698,14 +698,35 @@ fn glob_match(subject: &str, pattern: &str) -> bool {
 pub(crate) fn include_paths(args: &[String], base: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for arg in args {
-        let path = PathBuf::from(expand_home(&expand_env(arg)));
-        let full = if path.is_absolute() { path } else { base.join(path) };
+        let full = include_pattern(arg, base);
         let Ok(matches) = glob::glob(&full.to_string_lossy()) else { continue };
         let mut matched: Vec<PathBuf> = matches.flatten().filter(|path| path.is_file()).collect();
         matched.sort();
         files.extend(matched);
     }
     files
+}
+
+/// An `Include` argument as an absolute path or glob.
+fn include_pattern(arg: &str, base: &Path) -> PathBuf {
+    let path = PathBuf::from(expand_home(&expand_env(arg)));
+    if path.is_absolute() { path } else { base.join(path) }
+}
+
+/// The directories in which a new or changed file can change what an `Include` line reads: the
+/// directory of a plain path, or the part of a glob before its first wildcard.
+pub(crate) fn include_dirs(args: &[String], base: &Path) -> Vec<PathBuf> {
+    let literal = |full: PathBuf| {
+        let mut dir = PathBuf::new();
+        for component in full.components() {
+            if component.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
+                return dir;
+            }
+            dir.push(component);
+        }
+        dir.parent().map(Path::to_path_buf).unwrap_or(dir)
+    };
+    args.iter().map(|arg| literal(include_pattern(arg, base))).collect()
 }
 
 /// `%x` tokens replaced by `token`; `%%` is `%`, unknown tokens stay.

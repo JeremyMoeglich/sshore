@@ -13,7 +13,7 @@ use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 
 use sshore_core::effective::{self, Source};
 use sshore_core::handover::save::Inbox;
-use sshore_core::hosts::{Host, Hosts};
+use sshore_core::hosts::{ConfigWatch, Host, Hosts};
 use sshore_core::settings::Settings;
 use sshore_core::store::{self, Decrypted, StoreConfig, StoreKey};
 use sshore_core::keyring::{Lease, Retention};
@@ -52,6 +52,9 @@ const KEYRING_CHECK: Duration = Duration::from_secs(30);
 const RELOAD_SPIN: Duration = Duration::from_millis(500);
 const RELOAD_NOTE: Duration = Duration::from_millis(2500);
 const RELOAD_FADE: Duration = Duration::from_millis(400);
+/// How long the config files must stay unchanged before a watched change is read: editors and
+/// syncing tools write in bursts.
+const CONFIG_SETTLE: Duration = Duration::from_millis(200);
 const SIDEBAR_WIDTH: f32 = 240.0;
 
 fn search_id() -> Id {
@@ -97,6 +100,8 @@ pub(crate) enum Done {
     HandedOver { generation: u64, alias: String, handoff: Result<askpass::Handoff, String> },
     SaveReady,
     StoreDirty,
+    /// Something changed where the ssh config is read from.
+    ConfigDirty,
     Refreshed { job: u64, result: Result<Option<Decrypted>, String> },
     /// The editor renamed entries or saved a password.
     StoreChanged(Result<Decrypted, String>),
@@ -176,6 +181,9 @@ pub(crate) struct Sshore {
     search_folded: HashSet<PathBuf>,
     /// The last reload by hand: when, in which frame, and what changed.
     reloaded: Option<(Instant, u64, String)>,
+    config_watch: Option<ConfigWatch>,
+    /// When to check the config files after the watch saw a change.
+    config_check_at: Option<Instant>,
     dialog: Option<Dialog>,
     errors: Vec<String>,
 }
@@ -211,9 +219,12 @@ impl Sshore {
             folded: HashSet::new(),
             search_folded: HashSet::new(),
             reloaded: None,
+            config_watch: None,
+            config_check_at: None,
             dialog: None,
             errors: Vec::new(),
         };
+        this.watch_config();
         this.check_keyring();
         this
     }
@@ -255,6 +266,9 @@ impl Sshore {
             },
             Done::Store { .. } => {}
             Done::StoreDirty => self.reopen_store(),
+            Done::ConfigDirty => {
+                self.config_check_at.get_or_insert(Instant::now() + CONFIG_SETTLE);
+            }
             Done::Refreshed { job, result } => {
                 if job != self.lock_job {
                     return;
@@ -695,6 +709,7 @@ impl Sshore {
         let fresh = Hosts::load();
         self.sync.changed(&self.hosts, &fresh);
         self.hosts = fresh;
+        self.watch_config();
         // otherwise shown only while nothing is selected
         for err in self.hosts.errors() {
             if !self.errors.contains(err) {
@@ -716,6 +731,21 @@ impl Sshore {
                 self.page = None;
             }
         }
+    }
+
+    /// Watches where the config is read from, again when that changed or a directory appeared
+    /// (an `Include`d directory created after loading).
+    fn watch_config(&mut self) {
+        let dirs = self.hosts.watch_dirs();
+        if self.config_watch.as_ref().is_some_and(|watch| watch.dirs() == dirs) {
+            return;
+        }
+        let Worker { done, ctx } = self.worker.clone();
+        self.config_watch = ConfigWatch::new(dirs, move || {
+            if done.send(Done::ConfigDirty).is_ok() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Whether the config files differ on disk from what is shown, e.g. after editing them in
@@ -1251,9 +1281,18 @@ impl egui_software_backend::App for Sshore {
         }
         ctx.request_repaint_after(self.next_keyring_check - now);
 
-        // back from editing the files in another program
-        if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(true)))) && self.changed_on_disk() {
-            self.reload_quietly();
+        // A watched change once a burst of writes settled, or back from another program, which
+        // also covers filesystems that report no changes.
+        let focused = ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(true))));
+        if focused || self.config_check_at.is_some_and(|at| at <= now) {
+            self.config_check_at = None;
+            if self.changed_on_disk() {
+                self.reload_quietly();
+            } else {
+                self.watch_config();
+            }
+        } else if let Some(at) = self.config_check_at {
+            ctx.request_repaint_after(at - now);
         }
         if ctx.cumulative_pass_nr() > 0 {
             if !self.storage_started {

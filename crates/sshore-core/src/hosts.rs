@@ -1,10 +1,10 @@
 //! Finds the files ssh reads and the hosts defined in them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::{Block, ConfigFile, is_concrete_pattern};
-use crate::effective::{self, include_paths};
+use crate::effective::{self, include_dirs, include_paths};
 
 /// ssh's own limit for nested `Include`s.
 const MAX_INCLUDE_DEPTH: usize = 16;
@@ -63,6 +63,8 @@ pub struct Hosts {
     files: Vec<SourceFile>,
     hosts: Vec<Host>,
     errors: Vec<String>,
+    /// Where a change can change what is read; see [`Hosts::watch_dirs`].
+    dirs: BTreeSet<PathBuf>,
 }
 
 impl Hosts {
@@ -75,6 +77,8 @@ impl Hosts {
 
     pub fn load_from(path: &Path) -> Self {
         let mut hosts = Self::default();
+        // where the config appears when it does not exist yet
+        hosts.dirs.extend(path.parent().map(Path::to_path_buf));
         if path.exists() {
             let base = path.parent().unwrap_or(Path::new(""));
             hosts.read_file(path, base, &[], &mut HashSet::new(), &mut HashSet::new());
@@ -95,6 +99,13 @@ impl Hosts {
         self.files.iter().position(|file| file.path == path)
     }
 
+    /// The existing directories in which creating, changing, replacing or removing a file can
+    /// change what [`Hosts::load`] reads: those of the files read, of `~/.ssh/config` and of each
+    /// `Include` pattern (before its first wildcard).
+    pub fn watch_dirs(&self) -> Vec<PathBuf> {
+        self.dirs.iter().filter(|dir| dir.is_dir()).cloned().collect()
+    }
+
     /// Files that could not be read, as user-facing messages.
     pub fn errors(&self) -> &[String] {
         &self.errors
@@ -108,6 +119,11 @@ impl Hosts {
     /// `None` for a `Match`, which is not decided here.
     fn read_file(&mut self, path: &Path, base: &Path, scope: &[Option<Vec<String>>], visited: &mut HashSet<PathBuf>, seen_aliases: &mut HashSet<String>) {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.dirs.extend(path.parent().map(Path::to_path_buf));
+        // through a symlink, edits happen at its target
+        if path.is_symlink() {
+            self.dirs.extend(canonical.parent().map(Path::to_path_buf));
+        }
         if !visited.insert(canonical) {
             return;
         }
@@ -150,10 +166,41 @@ impl Hosts {
                 // everywhere
                 _ => Some(vec!["*".to_string()]),
             });
+            self.dirs.extend(include_dirs(args, base));
             for included in include_paths(args, base) {
                 self.read_file(&included, base, &inner, visited, seen_aliases);
             }
         }
+    }
+}
+
+/// Wakes whenever something in the given directories changes, except a mere read. Not every
+/// filesystem reports changes (network shares often do not), so it complements other checks.
+pub struct ConfigWatch {
+    dirs: Vec<PathBuf>,
+    _watcher: notify::RecommendedWatcher,
+}
+
+impl ConfigWatch {
+    /// Watches `dirs` (from [`Hosts::watch_dirs`]); one that cannot be watched is left out.
+    pub fn new(dirs: Vec<PathBuf>, wake: impl Fn() + Send + 'static) -> Option<Self> {
+        use notify::Watcher as _;
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // reading the files after a change must not wake again
+            if event.is_ok_and(|event| !event.kind.is_access()) {
+                wake();
+            }
+        })
+        .ok()?;
+        for dir in &dirs {
+            let _ = watcher.watch(dir, notify::RecursiveMode::NonRecursive);
+        }
+        Some(Self { dirs, _watcher: watcher })
+    }
+
+    /// The directories as given, to tell whether [`Hosts::watch_dirs`] changed since.
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
     }
 }
 
@@ -192,5 +239,43 @@ mod tests {
         assert!(hosts.files()[dup.file()].path().ends_with("conf.d/a.conf"));
         assert_eq!(dup.block().description(hosts.files()[dup.file()].config()), "Team box");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn watches_where_includes_can_find_new_files_and_wakes_on_them() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        for sub in ["conf.d", "later.d", "other"] {
+            std::fs::create_dir(dir.join(sub)).unwrap();
+        }
+        let main = dir.join("config");
+        std::fs::write(&main, "Include conf.d/*.conf\nInclude other/fixed\nInclude later.d/*\n").unwrap();
+        std::fs::write(dir.join("conf.d/a.conf"), "Host a\n").unwrap();
+
+        let hosts = Hosts::load_from(&main);
+        let dirs = hosts.watch_dirs();
+        // macOS adds the targets of its /var symlink
+        for expected in [dir.clone(), dir.join("conf.d"), dir.join("later.d"), dir.join("other")] {
+            assert!(dirs.contains(&expected), "{expected:?} missing from {dirs:?}");
+        }
+
+        let (sender, woken) = std::sync::mpsc::channel();
+        let _watch = ConfigWatch::new(dirs, move || {
+            let _ = sender.send(());
+        })
+        .unwrap();
+        std::fs::write(dir.join("later.d/new"), "Host new\n").unwrap();
+        woken.recv_timeout(std::time::Duration::from_secs(5)).expect("a new included file wakes the watch");
+        let settle = || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            while woken.try_recv().is_ok() {}
+        };
+        settle();
+        assert!(Hosts::load_from(&main).find("new").is_some());
+        // The app reads the files after each wake-up, which must not keep waking it. NTFS reports
+        // the first listing of a new directory (its access time; again at most hourly).
+        settle();
+        Hosts::load_from(&main);
+        assert!(woken.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "reading woke the watch");
     }
 }
