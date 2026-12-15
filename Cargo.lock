@@ -3222,7 +3222,7 @@ dependencies = [
 
 [[package]]
 name = "sshore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "egui",
  "egui_software_backend",
@@ -3241,7 +3241,7 @@ dependencies = [
 
 [[package]]
 name = "sshore-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.4",
