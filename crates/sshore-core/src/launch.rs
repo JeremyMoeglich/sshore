@@ -18,8 +18,7 @@ pub fn open_in_terminal(alias: &str, handover: Option<&Token>, settings: &Settin
         cmd.extend(["--handover".into(), token.to_string().as_str().into()]);
     }
     cmd.push(alias.into());
-    let mut command = terminal_command(&cmd, settings)?;
-    spawn_detached(&mut command)
+    spawn_terminal(terminal_command(&cmd, settings)?)
 }
 
 /// The path of sshore's executable for the terminal to run. When an update (or a rebuild)
@@ -111,14 +110,89 @@ fn platform_opener(file: &[OsString]) -> Command {
     command
 }
 
+/// sshore itself, in a new console: [`spawn_terminal`] opens it in the user's default
+/// terminal (Windows Terminal or conhost).
 #[cfg(windows)]
 fn platform_terminal(cmd: &[OsString]) -> Result<Command, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    // A new console opens in the user's default terminal (Windows Terminal or conhost).
     let mut command = Command::new(&cmd[0]);
-    command.args(&cmd[1..]).creation_flags(CREATE_NEW_CONSOLE);
+    command.args(&cmd[1..]);
     Ok(command)
+}
+
+/// Starts `command` (program and arguments only) in a console of its own that inherits no handle
+/// from sshore. Without explicit standard handles, Windows connects the new process to its new
+/// console. `Command` passes sshore's own instead as soon as one is set (or the window was started
+/// with any): those of the window are its startup pipe and NUL, so ssh would read nothing and
+/// write into a closed pipe while the terminal stays blank. A terminal application (`wt ...`)
+/// ignores the console it is given.
+#[cfg(windows)]
+fn spawn_terminal(command: Command) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+
+    let program = command.get_program();
+    let name = program.to_string_lossy().into_owned();
+    let path = find_in_path(program).ok_or_else(|| format!("could not start {name}: not found"))?;
+    let application: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let args: Vec<Vec<u16>> = command.get_args().map(|arg| arg.encode_wide().collect()).collect();
+    let mut line = command_line(path.as_os_str().encode_wide().collect(), &args);
+    line.push(0);
+    // SAFETY: both structs are plain data for which all zeroes is valid; cb is set as required.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: NUL-terminated application name and mutable command line, which outlive the call;
+    // null attributes, environment and directory are inherited from this process.
+    let started = unsafe {
+        CreateProcessW(
+            application.as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_CONSOLE,
+            std::ptr::null(), std::ptr::null(), &startup, &mut info,
+        )
+    };
+    if started == 0 {
+        return Err(format!("could not start {name}: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: CreateProcessW returned these handles to us; nothing else closes them.
+    unsafe {
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+    Ok(())
+}
+
+/// A command line that the Microsoft C runtime (and Rust) split back into `program` and `args`.
+/// The program name is read up to the closing quote without escapes, and paths contain no quotes.
+#[cfg(any(windows, test))]
+fn command_line(program: Vec<u16>, args: &[Vec<u16>]) -> Vec<u16> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let mut line = vec![QUOTE];
+    line.extend(program);
+    line.push(QUOTE);
+    for arg in args {
+        line.push(b' ' as u16);
+        if !arg.is_empty() && !arg.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == QUOTE) {
+            line.extend(arg);
+            continue;
+        }
+        // Backslashes are literal unless they precede a quote: double those, then escape the quote.
+        line.push(QUOTE);
+        let mut backslashes = 0;
+        for &c in arg {
+            if c == BACKSLASH {
+                backslashes += 1;
+                continue;
+            }
+            let escapes = if c == QUOTE { 2 * backslashes + 1 } else { backslashes };
+            line.extend(std::iter::repeat_n(BACKSLASH, escapes));
+            line.push(c);
+            backslashes = 0;
+        }
+        line.extend(std::iter::repeat_n(BACKSLASH, 2 * backslashes));
+        line.push(QUOTE);
+    }
+    line
 }
 
 #[cfg(not(windows))]
@@ -165,16 +239,30 @@ fn terminal_args(name: &str) -> &'static [&'static str] {
     }
 }
 
-#[cfg(not(windows))]
-fn find_in_path(program: &str) -> Option<PathBuf> {
-    let program = Path::new(program);
-    if program.components().count() > 1 {
-        return program.is_file().then(|| program.to_path_buf());
+/// `program` itself when it names a path, otherwise its file in `PATH`; on Windows, `name.exe`
+/// stands for a `name` without extension. Unlike Windows' own search, the current directory is
+/// not searched.
+fn find_in_path(program: impl AsRef<std::ffi::OsStr>) -> Option<PathBuf> {
+    let program = Path::new(program.as_ref());
+    let mut names = vec![program.to_path_buf()];
+    if cfg!(windows) && program.extension().is_none() {
+        names.insert(0, program.with_extension("exe"));
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(program)).find(|path| path.is_file())
+    // App execution aliases (WindowsApps\wt.exe) are reparse points that cannot be opened.
+    let found = |path: &Path| if cfg!(windows) { path.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) } else { path.is_file() };
+    if program.components().count() > 1 {
+        return names.into_iter().find(|path| found(path));
+    }
+    let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
+    dirs.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name))).find(|path| found(path))
 }
 
-/// Starts the terminal so it outlives sshore and does not receive signals meant for it.
+#[cfg(not(windows))]
+fn spawn_terminal(mut command: Command) -> Result<(), String> {
+    spawn_detached(&mut command)
+}
+
+/// Starts the terminal or editor so it outlives sshore and does not receive signals meant for it.
 fn spawn_detached(command: &mut Command) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -199,5 +287,14 @@ mod tests {
         let file = Path::new("/home/me/.ssh/config");
         assert_eq!(args(&editor_command("code --goto {file}:{line}", file, 12)), ["--goto", "/home/me/.ssh/config:12"]);
         assert_eq!(args(&editor_command("kate --line {line}", file, 3)), ["--line", "3", "/home/me/.ssh/config"]);
+    }
+
+    #[test]
+    fn command_line_round_trips_through_the_c_runtime_rules() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let line = |args: &[&str]| String::from_utf16(&command_line(wide(r"C:\Program Files\sshore\sshore.exe"), &args.iter().map(|a| wide(a)).collect::<Vec<_>>())).unwrap();
+        assert_eq!(line(&["connect", "web-1"]), r#""C:\Program Files\sshore\sshore.exe" connect web-1"#);
+        assert_eq!(line(&["", "a b", r"C:\dir\", r#"say "hi""#, r#"x\"y"#]), r#""C:\Program Files\sshore\sshore.exe" "" "a b" C:\dir\ "say \"hi\"" "x\\\"y""#);
+        assert_eq!(line(&[r"C:\my dir\"]), r#""C:\Program Files\sshore\sshore.exe" "C:\my dir\\""#);
     }
 }

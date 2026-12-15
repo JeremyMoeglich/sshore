@@ -33,3 +33,4 @@ os-keyring = { package = "keyring", version = "3.6.3", features = ["apple-native
 
 [target.'cfg(target_os = "windows")'.dependencies]
 os-keyring = { package = "keyring", version = "3.6.3", features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
