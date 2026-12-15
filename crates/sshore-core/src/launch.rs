@@ -10,12 +10,16 @@ use std::process::Command;
 
 use crate::handover::Token;
 use crate::settings::Settings;
+use crate::upload::PublicKey;
 
-/// Opens a new terminal window running `sshore connect [--handover <token>] <alias>`.
-pub fn open_in_terminal(alias: &str, handover: Option<&Token>, settings: &Settings) -> Result<(), String> {
+/// Opens a new terminal for the normal login or a one-shot public key upload.
+pub fn open_in_terminal(alias: &str, handover: Option<&Token>, upload: Option<&PublicKey>, settings: &Settings) -> Result<(), String> {
     let mut cmd: Vec<OsString> = vec![own_executable()?.into(), "connect".into()];
     if let Some(token) = handover {
         cmd.extend(["--handover".into(), token.to_string().as_str().into()]);
+    }
+    if let Some(key) = upload {
+        cmd.extend(["--upload-key".into(), key.argument().into()]);
     }
     cmd.push(alias.into());
     spawn_terminal(terminal_command(&cmd, settings)?)

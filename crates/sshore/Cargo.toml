@@ -15,6 +15,7 @@ pollster = "1"
 rfd = "0.18"
 similar = "2.7"
 strsim = "0.11"
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

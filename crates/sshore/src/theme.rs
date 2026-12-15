@@ -231,8 +231,14 @@ pub fn text_edit(ui: &mut Ui, edit: TextEdit<'_>, icon: Option<Icon>, width: f32
 /// A text field with an optional icon inside on the left and a button inside on the right;
 /// returns the field's response and whether the button was clicked.
 pub fn text_edit_with(ui: &mut Ui, edit: TextEdit<'_>, icon: Option<Icon>, action: Option<(Icon, &str)>, width: f32) -> (Response, bool) {
+    let (response, clicked) = text_edit_actions(ui, edit, icon, action.as_slice(), width);
+    (response, clicked.is_some())
+}
+
+/// Buttons are arranged from the right edge inwards.
+pub fn text_edit_actions(ui: &mut Ui, edit: TextEdit<'_>, icon: Option<Icon>, actions: &[(Icon, &str)], width: f32) -> (Response, Option<usize>) {
     let left = if icon.is_some() { 32 } else { 10 };
-    let right = if action.is_some() { 38 } else { 10 };
+    let right = 10 + actions.len() as i8 * 28;
     let edit = edit.margin(Margin { left, right, top: 7, bottom: 7 }).min_size(vec2(width, CONTROL_HEIGHT)).desired_width(width);
     let response = ui.add(edit);
     let palette = &DARK;
@@ -240,12 +246,16 @@ pub fn text_edit_with(ui: &mut Ui, edit: TextEdit<'_>, icon: Option<Icon>, actio
         let center = egui::pos2(response.rect.left() + 17.0, response.rect.center().y);
         icon.paint(ui.painter(), Rect::from_center_size(center, Vec2::splat(15.0)), palette.faint);
     }
-    let clicked = action.is_some_and(|(icon, tip)| {
-        let rect = Rect::from_center_size(egui::pos2(response.rect.right() - 18.0, response.rect.center().y), Vec2::splat(26.0));
-        let button = ui.interact(rect, response.id.with("action"), Sense::CLICK).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    let mut clicked = None;
+    for (i, &(icon, tip)) in actions.iter().enumerate() {
+        let center = response.rect.right_center() - vec2(18.0 + i as f32 * 28.0, 0.0);
+        let rect = Rect::from_center_size(center, Vec2::splat(26.0));
+        let button = ui.interact(rect, response.id.with(("action", i)), Sense::CLICK).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
         paint_icon_button(ui, rect, &button, icon, true, 0.0);
-        button.clicked()
-    });
+        if button.clicked() {
+            clicked = Some(i);
+        }
+    }
     (response, clicked)
 }
 
@@ -500,7 +510,8 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
 pub fn dialog<T>(ctx: &egui::Context, id: egui::Id, width: f32, add: impl FnOnce(&mut Ui) -> T) -> egui::ModalResponse<T> {
     egui::Modal::new(id).frame(dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(width);
-        egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 70.0).auto_shrink([false, true]).show(ui, add).inner
+        ui.set_max_height(ctx.content_rect().height() - 70.0);
+        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, add).inner
     })
 }
 

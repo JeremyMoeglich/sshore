@@ -1,7 +1,9 @@
 //! The window: the config files and their hosts in the sidebar, the selected one's details beside
 //! them. Drawn by egui on the CPU, so it starts without a GPU and looks the same everywhere.
 
+mod generate;
 mod unlock;
+mod upload;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,7 @@ use sshore_core::effective::{self, Source};
 use sshore_core::handover::save::Inbox;
 use sshore_core::hosts::{ConfigWatch, Host, Hosts};
 use sshore_core::settings::Settings;
+use sshore_core::upload::PublicKey;
 use sshore_core::store::{self, Decrypted, StoreConfig, StoreKey};
 use sshore_core::keyring::{Lease, Retention};
 use sshore_core::{askpass, handover, launch};
@@ -97,7 +100,10 @@ pub(crate) enum Done {
     Storage(std::io::Result<()>),
     Store { job: u64, lease: Lease, opened: Result<Decrypted, String> },
     Keyring(unlock::ResultOf),
-    HandedOver { generation: u64, alias: String, handoff: Result<askpass::Handoff, String> },
+    IdentityFile(u64, Option<PathBuf>),
+    Generated(u64, Result<PublicKey, String>),
+    PublicKey(u64, Option<(PathBuf, Result<PublicKey, String>)>),
+    HandedOver { generation: u64, alias: String, upload: Option<PublicKey>, handoff: Result<askpass::Handoff, String> },
     SaveReady,
     StoreDirty,
     /// Something changed where the ssh config is read from.
@@ -139,6 +145,8 @@ struct StoreWrite {
 }
 
 enum Dialog {
+    Generate(Box<generate::Generate>),
+    Upload(upload::Upload),
     Settings(SettingsDialog),
     Store(StoreDialog),
     Sync(Box<sync::Dialog>),
@@ -318,7 +326,23 @@ impl Sshore {
                 self.accept_save();
             }
             Done::SaveReady => self.accept_save(),
-            Done::HandedOver { generation, alias, handoff } => {
+            Done::IdentityFile(job, file) => {
+                if let Some(Page::Host(host)) = &mut self.page {
+                    host.picked_identity(job, file, &self.hosts);
+                }
+            }
+            Done::Generated(job, result) => {
+                self.dialog = match self.dialog.take() {
+                    Some(Dialog::Generate(dialog)) => dialog.finished(job, result, self),
+                    other => other,
+                };
+            }
+            Done::PublicKey(job, key) => {
+                if let Some(Dialog::Upload(dialog)) = &mut self.dialog {
+                    dialog.picked(job, key);
+                }
+            }
+            Done::HandedOver { generation, alias, upload, handoff } => {
                 // A lock or expiry while the terminal was being prepared
                 // revokes unclaimed passwords and return tickets.
                 let current = generation == self.keyring.generation && matches!(&self.lock, Lock::Unlocked(u) if !u.lease.expired());
@@ -327,7 +351,7 @@ impl Sshore {
                 } else {
                     None
                 };
-                match launch::open_in_terminal(&alias, handoff.as_ref().map(|h| &h.token), &self.settings) {
+                match launch::open_in_terminal(&alias, handoff.as_ref().map(|h| &h.token), upload.as_ref(), &self.settings) {
                     Ok(()) => {
                         self.handovers.retain(handover::Token::pending);
                         if let Some(handoff) = handoff {
@@ -607,18 +631,18 @@ impl Sshore {
             && let Some(index) = self.enter_target(ctx, &rows)
             && let Selection::Host(alias) = &rows[index].selection
         {
-            self.connect(alias);
+            self.connect(alias, None);
         }
     }
 
     /// Opens a terminal connecting to `alias`. While unlocked, hands the connection the saved
     /// passwords it needs first, so it does not have to open the database itself.
-    fn connect(&mut self, alias: &str) {
+    fn connect(&mut self, alias: &str, upload: Option<PublicKey>) {
         if self.writing_host() == Some(alias) {
             return;
         }
         let (Lock::Unlocked(unlocked), Some(config)) = (&mut self.lock, self.settings.store.clone()) else {
-            if let Err(err) = launch::open_in_terminal(alias, None, &self.settings) {
+            if let Err(err) = launch::open_in_terminal(alias, None, upload.as_ref(), &self.settings) {
                 self.error(err);
             }
             return;
@@ -638,7 +662,7 @@ impl Sshore {
         let database = unlocked.decrypted.database().clone();
         let alias = alias.to_string();
         let generation = self.keyring.generation;
-        self.worker.spawn(move || Done::HandedOver { generation, handoff: askpass::hand_over(&alias, &database, &config, inbox), alias });
+        self.worker.spawn(move || Done::HandedOver { generation, upload, handoff: askpass::hand_over(&alias, &database, &config, inbox), alias });
     }
 
     /// Starts a new host in the selected file, or the selected host's, else `~/.ssh/config`.
@@ -706,6 +730,10 @@ impl Sshore {
     /// Re-reads the ssh config (and the store's state), keeping the selection where it still
     /// exists. A page with changes stays as it is: saving it checks its files did not change.
     pub(crate) fn reload_quietly(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Upload(_) | Dialog::Generate(_))) {
+            self.dialog = None;
+            self.error("SSH config changed. Check the destination and choose the key again.");
+        }
         let fresh = Hosts::load();
         self.sync.changed(&self.hosts, &fresh);
         self.hosts = fresh;
@@ -836,9 +864,15 @@ impl Sshore {
         self.dialog = Some(Dialog::Sync(Box::new(dialog)));
     }
 
+    pub(crate) fn generate_identity(&mut self) {
+        self.dialog = Some(Dialog::Generate(Box::new(generate::Generate::new(None))));
+    }
+
     fn show_dialog(&mut self, ctx: &egui::Context) {
         let open = match self.dialog.take() {
             None => return,
+            Some(Dialog::Generate(dialog)) => dialog.show(self, ctx),
+            Some(Dialog::Upload(dialog)) => dialog.show(self, ctx),
             Some(Dialog::Sync(mut dialog)) => dialog.show(self, ctx).then_some(Dialog::Sync(dialog)),
             Some(Dialog::Settings(mut dialog)) => self.settings_dialog(&mut dialog, ctx).then_some(Dialog::Settings(dialog)),
             Some(Dialog::Store(mut dialog)) => dialog.show(self, ctx).then_some(Dialog::Store(dialog)),
@@ -1043,10 +1077,13 @@ impl Sshore {
                 }
             }
             Some(Page::Host(page)) => {
-                if let Some(alias) = page.alias().map(str::to_string)
-                    && theme::button_enabled(ui, self.writing_host() != Some(&alias), Kind::Primary, Some(Icon::Terminal), "Connect").clicked()
-                {
-                    self.connect(&alias);
+                let Some(alias) = page.alias().map(str::to_string) else { return };
+                let enabled = self.writing_host() != Some(&alias);
+                let connect = theme::button_enabled(ui, enabled, Kind::Primary, Some(Icon::Terminal), "Connect").clicked();
+                if theme::button_enabled(ui, enabled, Kind::Secondary, Some(Icon::Key), "Upload public key").clicked() {
+                    self.dialog = Some(Dialog::Upload(upload::Upload::new(alias, page)));
+                } else if connect {
+                    self.connect(&alias, None);
                 }
             }
             Some(Page::File(page)) => {
@@ -1191,7 +1228,7 @@ impl Sshore {
                         }
                     }
                     Selection::File(path) if action => self.open_in_editor(&path, None),
-                    Selection::Host(alias) if action => self.connect(&alias),
+                    Selection::Host(alias) if action => self.connect(&alias, None),
                     selection if response.clicked() => self.select(selection),
                     _ => {}
                 }
@@ -1310,7 +1347,7 @@ impl egui_software_backend::App for Sshore {
         }
         self.refresh_store(&ctx);
         self.navigate(&ctx);
-        if self.page.as_ref().is_some_and(Page::can_save) && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
+        if self.dialog.is_none() && self.page.as_ref().is_some_and(Page::can_save) && ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_page();
         }
         let palette = &theme::DARK;
@@ -1327,6 +1364,9 @@ impl egui_software_backend::App for Sshore {
 
     fn on_exit(&mut self, _: &egui::Context) {
         self.keyring.finish();
+        if let Some(Dialog::Generate(dialog)) = &mut self.dialog {
+            dialog.finish_write();
+        }
         // Closing the window immediately after Save must not cut off the file replacement.
         if let Some(write) = self.writing.take() {
             let _ = write.thread.join();

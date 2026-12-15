@@ -14,8 +14,9 @@ use sshore_core::effective::{self, Auth, Destination, Effective, Files, Source, 
 use sshore_core::hosts::Hosts;
 use sshore_core::store;
 
-use crate::app::{Lock, Selection, Sshore, display_path, source_label};
+use crate::app::{Done, Lock, Selection, Sshore, display_path, source_label};
 use crate::icons::Icon;
+use crate::key_picker::{self, Choice, Picker};
 use crate::page::{Saved, breaks, include_loop, load, located, looping, overlay, problem_alerts};
 use crate::theme;
 
@@ -41,6 +42,8 @@ pub(crate) struct HostPage {
     loaded: Vec<Loaded>,
     /// A new password to save in KeePass; empty keeps the saved one.
     password: String,
+    identities: Picker,
+    browsing: Option<u64>,
     show_password: bool,
     password_conflict: bool,
     /// Give the host its own `Host` line instead of the one it shares.
@@ -167,6 +170,8 @@ impl HostPage {
             file,
             loaded,
             password: String::new(),
+            identities: Picker::default(),
+            browsing: None,
             show_password: false,
             password_conflict: false,
             alone: false,
@@ -188,6 +193,24 @@ impl HostPage {
 
     pub(crate) fn alias(&self) -> Option<&str> {
         self.existing.as_ref().map(|(alias, _)| alias.as_str())
+    }
+
+    pub(crate) fn effective(&self) -> Option<&Effective> {
+        self.plan.as_ref().ok().map(|plan| &plan.effective)
+    }
+
+    pub(crate) fn add_identity(&mut self, path: &Path, hosts: &Hosts) {
+        self.identities.add_identity(&mut self.edit.identity_files, path);
+        self.refresh(hosts);
+    }
+
+    pub(crate) fn picked_identity(&mut self, job: u64, file: Option<PathBuf>, hosts: &Hosts) {
+        if self.browsing == Some(job) {
+            self.browsing = None;
+            if let Some(path) = file {
+                self.add_identity(&path, hosts);
+            }
+        }
     }
 
     pub(crate) fn edits(&self, path: &Path) -> bool {
@@ -617,13 +640,22 @@ impl HostPage {
         let keys_width = width - password_width - 14.0;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            column(ui, keys_width, "Identity files", |ui, _| {
+            column(ui, keys_width, "Private key paths", |ui, _| {
                 let placeholder = plan.map_or_else(String::new, inherited_keys);
-                let edit = TextEdit::multiline(&mut self.edit.identity_files)
-                    .id_salt("edit-keys")
-                    .desired_rows(1)
-                    .hint_text(RichText::new(&placeholder).color(palette.faint));
-                theme::text_edit(ui, edit, Some(Icon::Key), keys_width).on_hover_text(placeholder);
+                let (field, choice) = self.identities.show(ui, &mut self.edit.identity_files, &placeholder, plan.map(|p| &p.effective), false);
+                if field.changed() || choice.is_some() {
+                    self.browsing = None;
+                }
+                match choice {
+                    Some(Choice::Browse) => {
+                        let job = app.next_job();
+                        self.browsing = Some(job);
+                        let pick = key_picker::file_dialog(false).pick_file();
+                        app.worker.spawn(move || Done::IdentityFile(job, pollster::block_on(pick).map(|file| file.path().to_owned())));
+                    }
+                    Some(Choice::Generate) => app.generate_identity(),
+                    Some(Choice::File(_)) | None => { field.on_hover_text(placeholder); }
+                }
                 if let Some(plan) = plan {
                     value_notes(ui, plan, "identityfile", false);
                 }

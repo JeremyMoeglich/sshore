@@ -78,3 +78,44 @@ fn connect_removes_only_the_obsolete_keepass_index() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("store-index.toml"));
     assert!(index.is_dir());
 }
+
+#[test]
+fn upload_uses_one_login_and_the_same_password_handover_as_connect() {
+    use std::os::unix::fs::PermissionsExt;
+    use sshore_core::{handover, paths, upload::PublicKey};
+
+    let (dir, mut cli) = fixture();
+    let home = dir.path();
+    let settings = home.join(if cfg!(target_os = "macos") { "Library/Application Support/sshore" } else { ".config/sshore" });
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(settings.join("settings.toml"), "[store]\ndatabase = 'unused.kdbx'\n").unwrap();
+    fs::write(home.join(".ssh/config"), "Host web\n  HostName example.test\n  User deploy\n").unwrap();
+    let public = home.join("test.pub");
+    fs::write(&public, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti test\n").unwrap();
+    let key = PublicKey::read(&public).unwrap();
+    let ssh = home.join("ssh");
+    fs::remove_file(&ssh).unwrap();
+    fs::write(&ssh, r#"#!/bin/sh
+set -eu
+echo login >> "$HOME/logins"
+[ "$SSH_ASKPASS_REQUIRE" = force ]
+[ "$("$SSH_ASKPASS" "deploy@example.test's password: ")" = fixture ]
+while [ "$1" != -- ]; do
+    case "$1" in -T|-o*) shift ;; *) exit 1 ;; esac
+done
+[ "$#" = 3 ] && [ "$2" = web ] || exit 1
+export PATH=/usr/bin:/bin
+exec sh -c "$3"
+"#).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let handoff = handover::create(b"[[saved]]\nalias='web'\nuser='deploy'\ntitle='web'\npassword='fixture'\n").unwrap();
+    cli.env("XDG_RUNTIME_DIR", paths::runtime_dir());
+    cli.args(["connect", "--handover", &handoff.to_string(), "--upload-key", &key.argument(), "web"]);
+    let out = cli.output().unwrap();
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && message.contains("Public key added"), "{message}");
+    assert_eq!(fs::read(home.join(".ssh/authorized_keys")).unwrap(), fs::read(public).unwrap());
+    assert_eq!(fs::read_to_string(home.join("logins")).unwrap(), "login\n");
+    assert!(!handoff.pending());
+}

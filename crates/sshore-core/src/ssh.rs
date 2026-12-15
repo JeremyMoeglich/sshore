@@ -5,8 +5,9 @@ use std::process::Command;
 
 use crate::askpass;
 use crate::settings::Settings;
+use crate::upload::PublicKey;
 
-/// Runs `ssh <alias>` in this terminal and returns the exit code to exit with.
+/// Runs one SSH session in this terminal, optionally to install a public key.
 ///
 /// With a KeePass database linked, ssh asks sshore for passwords (see [`askpass`]), using the
 /// ones the app handed over with `handover`, if any.
@@ -17,17 +18,29 @@ use crate::settings::Settings;
 ///
 /// When ssh itself fails (exit code 255: unreachable host, failed authentication, ...), waits for
 /// Enter first, so the error stays readable in terminals that close when their command exits.
-pub fn connect(alias: &str, handover: Option<&str>) -> i32 {
+pub fn connect(alias: &str, handover: Option<&str>, upload: Option<&PublicKey>) -> i32 {
     let mut command = Command::new("ssh");
+    if let Some(key) = upload {
+        eprintln!("Uploading {} {} to {alias}…", key.algorithm, key.fingerprint);
+        // Keep the alias's authentication and routing, but run just the installer.
+        command.args([
+            "-T", "-oRemoteCommand=none", "-oSessionType=default", "-oStdinNull=no",
+            "-oForkAfterAuthentication=no", "-oClearAllForwardings=yes",
+        ]);
+    }
     command.arg("--").arg(alias);
     if std::env::var("TERM").is_ok_and(|term| unknown_to_servers(&term)) {
         command.env("TERM", "xterm-256color");
     }
-    let _session = (handover.is_some() || Settings::load().store.is_some()).then(|| askpass::prepare(&mut command, alias, handover)).flatten();
+    let session = (handover.is_some() || Settings::load().store.is_some()).then(|| askpass::prepare(&mut command, alias, handover)).flatten();
     outlive_ssh();
     let terminal = TerminalMode::save();
-    let code = match command.status() {
-        Ok(status) => status.code().unwrap_or(1),
+    let result = match upload {
+        Some(key) => key.install(&mut command),
+        None => command.status().map(|status| status.code().unwrap_or(1)),
+    };
+    let code = match result {
+        Ok(code) => code,
         Err(err) => {
             eprintln!("sshore: could not run ssh: {err}");
             255
@@ -35,7 +48,8 @@ pub fn connect(alias: &str, handover: Option<&str>) -> i32 {
     };
     // askpass may have been interrupted while it hid the typed characters
     terminal.restore();
-    if code == 255 {
+    drop(session);
+    if code == 255 && upload.is_none() {
         // the terminal may be gone (closed window): nothing to show then
         let _ = write!(std::io::stderr(), "\nssh failed; press Enter to close.");
         let _ = std::io::stdin().read_line(&mut String::new());

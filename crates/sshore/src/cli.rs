@@ -2,7 +2,7 @@
 use std::io::{self, Write};
 
 use sshore_core::hosts::{Host, Hosts};
-use sshore_core::{ssh, store};
+use sshore_core::{ssh, store, upload::PublicKey};
 
 pub fn completions(shell: &str) {
     let script = match shell {
@@ -45,14 +45,30 @@ pub fn list() -> i32 {
     i32::from(!hosts.errors().is_empty())
 }
 
-pub fn connect(alias: &str, handover: Option<&str>) -> i32 {
+pub fn connect(alias: &str, handover: Option<&str>, upload: Option<&str>) -> i32 {
+    let Some(encoded) = upload else { return run(alias, handover, None) };
+    let code = match PublicKey::from_argument(encoded) {
+        Ok(key) => run(alias, handover, Some(&key)),
+        Err(error) => {
+            eprintln!("sshore: {error}");
+            1
+        }
+    };
+    // A GUI upload opens a short-lived terminal. Keep every result readable,
+    // including errors before ssh was started (e.g. a removed alias).
+    let _ = write!(io::stderr(), "\nPress Enter to close.");
+    let _ = io::stdin().read_line(&mut String::new());
+    code
+}
+
+fn run(alias: &str, handover: Option<&str>, upload: Option<&PublicKey>) -> i32 {
     let hosts = Hosts::load();
     if aliases(&hosts).any(|name| name == alias) {
         drop(hosts);
         if let Err(error) = store::remove_legacy_index() {
             eprintln!("sshore: {error}");
         }
-        return ssh::connect(alias, handover);
+        return ssh::connect(alias, handover, upload);
     }
     if !hosts.errors().is_empty() {
         report_errors(&hosts);

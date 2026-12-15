@@ -5,12 +5,14 @@ pub mod effective;
 pub mod handover;
 pub mod hosts;
 pub mod keyring;
+pub mod keys;
 pub mod launch;
 pub mod paths;
 pub mod settings;
 pub mod ssh;
 pub mod store;
 pub mod sync;
+pub mod upload;
 
 /// Only compare syntax with an installed OpenSSH that implements it.
 /// Both OpenSSH_X.YpZ and OpenSSH_for_Windows_X.YpZ report on stderr.

@@ -4,7 +4,8 @@
 
 A native SSH launcher and editor for your existing OpenSSH config. Type part of a host alias and press **Enter** to connect in your terminal. Use **↑** and **↓** to choose another match.
 
-- Edit hosts in place, including jump hosts, identity files and authentication settings. See which file and line supplied an inherited value.
+- Edit hosts in place, including jump hosts, private key paths and authentication settings. See which file and line supplied an inherited value.
+- Generate an Ed25519, ECDSA P-256 or hybrid ML-DSA-44 + Ed25519 key locally, or choose an existing key. Upload the public key to a Unix host in one login, or copy it for a managed service. [How key upload works](docs/design-context.md#public-key-upload)
 - Keep comments, formatting and unfamiliar directives when editing. Review changes that affect other hosts before saving.
 - Optionally link a KeePass database to look up and save passwords, or sync a config with a shared file while keeping a local copy for offline use.
 

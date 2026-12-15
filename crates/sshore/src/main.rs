@@ -4,6 +4,7 @@ mod file_page;
 mod group_picker;
 mod host_page;
 mod icons;
+mod key_picker;
 mod launch;
 mod page;
 mod store_dialog;
@@ -40,9 +41,20 @@ fn main() {
             eprintln!("usage: sshore connect <alias>\nRun `sshore list` to see configured aliases.");
             std::process::exit(2);
         }
-        [command, alias] if command == "connect" => std::process::exit(cli::connect(alias, None)),
-        [command, flag, token, alias] if command == "connect" && flag == "--handover" => {
-            std::process::exit(cli::connect(alias, Some(token)))
+        [command, options @ .., alias] if command == "connect" => {
+            let (handover, options) = match options {
+                [flag, token, rest @ ..] if flag == "--handover" => (Some(token.as_str()), rest),
+                _ => (None, options),
+            };
+            let upload = match options {
+                [] => None,
+                [flag, key] if flag == "--upload-key" => Some(key.as_str()),
+                _ => {
+                    eprintln!("{HELP}");
+                    std::process::exit(2);
+                }
+            };
+            std::process::exit(cli::connect(alias, handover, upload))
         }
         _ => {
             eprintln!("{HELP}");
