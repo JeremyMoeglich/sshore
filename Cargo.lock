@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "sshore"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "egui",
  "egui_software_backend",
@@ -3734,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "sshore-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20 0.10.2",

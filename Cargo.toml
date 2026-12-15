@@ -6,7 +6,7 @@ exclude = ["vendor/keepass", "vendor/egui_software_backend"]
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-version = "0.1.1"
+version = "0.2.0"
 
 [workspace.dependencies]
 sshore-core = { path = "crates/sshore-core" }
