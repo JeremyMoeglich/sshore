@@ -4,6 +4,7 @@
 //! where it comes from. Edits are evaluated in memory as they are typed, so a value another block
 //! overrides, or another host a save would change, is pointed out before anything is written.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -44,7 +45,7 @@ pub(crate) struct HostPage {
     password: String,
     identities: Picker,
     browsing: Option<u64>,
-    show_password: bool,
+    revealed_password: Option<egui::Id>,
     password_conflict: bool,
     /// Give the host its own `Host` line instead of the one it shares.
     alone: bool,
@@ -172,7 +173,7 @@ impl HostPage {
             password: String::new(),
             identities: Picker::default(),
             browsing: None,
-            show_password: false,
+            revealed_password: None,
             password_conflict: false,
             alone: false,
             plan: Err(String::new()),
@@ -412,6 +413,7 @@ impl HostPage {
     /// A refresh must never replace a draft or silently turn it into an
     /// overwrite of a password that changed after typing began.
     pub(crate) fn store_changed(&mut self, config: &store::StoreConfig, before: &store::Decrypted, after: &store::Decrypted) {
+        self.revealed_password = None;
         if self.password.is_empty() {
             return;
         }
@@ -428,7 +430,7 @@ impl HostPage {
     pub(crate) fn restore_password(&mut self, alias: &str, user: &str, draft: String) {
         if self.alias() == Some(alias) && self.password.is_empty() && self.shown().is_some_and(|plan| plan.effective.user() == user) {
             self.password = draft;
-            self.show_password = false;
+            self.revealed_password = None;
         }
     }
 
@@ -663,7 +665,9 @@ impl HostPage {
             if let Some(plan) = plan {
                 column(ui, password_width, "Password", |ui, _| {
                     let user = plan.effective.user();
-                    password_field(app, ui, (&mut self.password, &mut self.show_password), (self.edit.alias.trim(), &user), password_width);
+                    // A pending rename moves the existing entry on save.
+                    let alias = self.existing.as_ref().map_or_else(|| self.edit.alias.trim(), |(alias, _)| alias.as_str());
+                    password_field(app, ui, (&mut self.password, &mut self.revealed_password), (alias, &user), password_width);
                 });
             }
         });
@@ -676,7 +680,7 @@ impl HostPage {
                 theme::note(ui, "Password changed elsewhere.", palette.warning);
                 if ui.link("Use KeePass").clicked() {
                     self.password.clear();
-                    self.show_password = false;
+                    self.revealed_password = None;
                     self.password_conflict = false;
                 }
                 if ui.link("Keep my edit").clicked() {
@@ -799,12 +803,13 @@ impl HostPage {
 fn password_field(
     app: &mut Sshore,
     ui: &mut Ui,
-    (password, show_password): (&mut String, &mut bool),
+    (password, revealed): (&mut String, &mut Option<egui::Id>),
     (alias, user): (&str, &str),
     width: f32,
 ) {
     let palette = &theme::DARK;
     if app.writing_host() == Some(alias) {
+        *revealed = None;
         let mut status = "Saving to KeePass…";
         let edit = TextEdit::singleline(&mut status).interactive(false).text_color(palette.muted);
         theme::text_edit(ui, edit, Some(Icon::Lock), width);
@@ -812,29 +817,19 @@ fn password_field(
     }
     match (&app.lock, &app.settings.store) {
         (Lock::Unlocked(unlocked), Some(config)) => {
-            let entry =
-                unlocked.decrypted.contents.entries(&config.group).and_then(|entries| store::find_entry(entries, alias, user).map(|entry| entry.title.clone()));
-            if let Some(reason) = unlocked.decrypted.read_only() {
-                let label = if entry.is_some() { "Saved in KeePass · Read-only" } else { "KeePass · Read-only" };
-                ui.horizontal(|ui| {
-                    ui.set_height(theme::CONTROL_HEIGHT);
-                    theme::icon(ui, Icon::Lock, 15.0, palette.faint);
-                    ui.label(RichText::new(label).size(13.0).color(palette.muted));
-                }).response.on_hover_text(reason);
-                return;
-            }
-            let placeholder = match &entry {
-                Some(title) => format!("Saved in KeePass entry \"{title}\"; type to replace"),
-                None => "Not saved; type it to save it in KeePass".into(),
-            };
-            let edit =
-                TextEdit::singleline(password).id_salt("edit-password").password(!*show_password).hint_text(RichText::new(placeholder).color(palette.faint));
-            let toggle = if *show_password { (Icon::EyeOff, "Hide password") } else { (Icon::Eye, "Show password") };
-            if theme::text_edit_with(ui, edit, None, Some(toggle), width).1 {
-                *show_password = !*show_password;
+            let entry = unlocked.decrypted.host_entry(config, alias, user);
+            let saved = entry.as_ref().and_then(|entry| entry.get_password()).filter(|p| !p.is_empty());
+            let id = ui.make_persistent_id(("edit-password", &config.database, &config.group, alias, user));
+            let read_only = unlocked.decrypted.read_only();
+            let response = password_edit(ui, id, password, revealed, saved, read_only.is_some(), width);
+            if let Some(reason) = read_only {
+                response.on_hover_text(reason);
+            } else if password.is_empty() && let Some(title) = entry.as_ref().and_then(|entry| entry.get_title()) {
+                response.on_hover_text(format!("KeePass entry “{title}”"));
             }
         }
         _ => {
+            *revealed = None;
             let (label, tip) = if app.settings.store.is_none() {
                 ("Link KeePass", "Link a KeePass database to save passwords.")
             } else {
@@ -852,6 +847,41 @@ fn password_field(
             }
         }
     }
+}
+
+fn password_edit(
+    ui: &mut Ui, id: egui::Id, draft: &mut String, revealed: &mut Option<egui::Id>, saved: Option<&str>, read_only: bool, width: f32,
+) -> egui::Response {
+    let showing = *revealed == Some(id);
+    let has_draft = !read_only && !draft.is_empty();
+    let toggle = (has_draft || saved.is_some()).then_some(if showing { (Icon::EyeOff, "Hide password") } else { (Icon::Eye, "Show password") });
+
+    // Typing over the mask replaces the password. Only borrow the saved text for an
+    // explicit reveal, and only promote it to a draft if the user actually edits it.
+    let mut value = if showing { saved.unwrap_or_default() } else { "" };
+    let mut editable = Cow::Borrowed(value);
+    let edit = if read_only {
+        TextEdit::singleline(&mut value)
+    } else if showing && !has_draft {
+        TextEdit::singleline(&mut editable)
+    } else {
+        TextEdit::singleline(draft)
+    };
+    let hint = if saved.is_some() { "••••••••" } else if read_only { "Read-only" } else { "Enter password" };
+    let edit = edit.id(id).password(!showing).hint_text(hint);
+    let (response, clicked) = theme::text_edit_with(ui, edit, read_only.then_some(Icon::Lock), toggle, width);
+    if let Cow::Owned(text) = editable && text != value {
+        *draft = text;
+    }
+    // The widget outlives the unlock. Never let Undo recover a revealed password.
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), id) {
+        state.clear_undoer();
+        TextEdit::store_state(ui.ctx(), id, state);
+    }
+    // Clearing an edit restores the mask, never the previous plaintext.
+    let cleared = !read_only && response.changed() && draft.is_empty();
+    *revealed = (showing ^ clicked && !cleared).then_some(id);
+    response
 }
 
 fn column(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui, egui::Response)) {
@@ -1050,4 +1080,62 @@ impl Rows {
         let (row, line) = theme::property_rows(ui, &self.items)?;
         self.sources[row][line].clone()
     }
+}
+
+#[test]
+fn eye_reveals_the_current_password_without_creating_a_draft() {
+    use egui::{Context, Event, Id, Modifiers, PointerButton, RawInput, Rect, Shape};
+
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut draft = String::new();
+    let mut revealed = None;
+    let mut frame = |user, saved, read_only, events| {
+        let id = Id::unique(("password", user));
+        let input = RawInput { events, ..Default::default() };
+        let mut rect = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            rect = password_edit(ui, id, &mut draft, &mut revealed, saved, read_only, 180.0).rect;
+        });
+        output.textures_delta.clear();
+        let text: String = output.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        (rect, text, draft.clone())
+    };
+    let click = |pos| {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    };
+    let saved = Some("saved-value");
+    let (field, text, _) = frame("me", saved, false, vec![]);
+    assert_eq!(text, "••••••••");
+    let eye = field.right_center() - vec2(18.0, 0.0);
+    frame("me", saved, false, click(eye));
+    assert_eq!(frame("me", saved, false, vec![]), (field, "saved-value".into(), String::new()));
+    frame("me", saved, false, click(eye));
+    assert_eq!(frame("me", saved, false, vec![]), (field, "••••••••".into(), String::new()));
+
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let select_all = || key(egui::Key::A, Modifiers::COMMAND);
+    frame("me", saved, false, click(eye));
+    frame("me", saved, false, vec![]);
+    frame("me", saved, false, click(field.center()));
+    assert_eq!(frame("me", saved, false, vec![select_all(), Event::Text("edited".into())]).2, "edited");
+    frame("me", saved, false, vec![select_all(), key(egui::Key::Backspace, Modifiers::NONE)]);
+    assert_eq!(frame("me", saved, false, vec![]), (field, "••••••••".into(), String::new()));
+
+    frame("me", saved, false, click(eye));
+    assert_eq!(frame("other", Some("other-value"), true, vec![]).1, "••••••••");
+    frame("other", Some("other-value"), true, click(eye));
+    assert_eq!(frame("other", Some("other-value"), true, vec![]).1, "other-value");
+    frame("other", Some("other-value"), true, click(field.center()));
+    assert_eq!(frame("other", Some("other-value"), true, vec![Event::Text("x".into())]).2, "");
+
+    frame("me", saved, false, vec![]);
+    frame("me", saved, false, click(field.center()));
+    assert_eq!(frame("me", saved, false, vec![Event::Text("new".into())]).2, "new");
+    frame("me", saved, false, click(eye));
+    assert_eq!(frame("me", saved, false, vec![]), (field, "new".into(), "new".into()));
 }

@@ -11,7 +11,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use keepass::db::{GroupId, fields};
+use keepass::db::{EntryId, EntryRef, GroupId, fields};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError};
 use keepass::{Database, DatabaseKey, UpdateKey};
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,12 @@ impl Decrypted {
         &self.database
     }
 
+    /// Borrow the matching entry from this unlock without copying its password into the UI index.
+    pub fn host_entry(&self, config: &StoreConfig, alias: &str, user: &str) -> Option<EntryRef<'_>> {
+        let entry = find_entry(self.contents.entries(&config.group)?, alias, user)?;
+        self.database.entry(entry.id)
+    }
+
     /// Return the verified database so the editor never needs a second refresh.
     pub fn save_host(&self, config: &StoreConfig, old: Option<&str>, alias: &str, password: Option<(&str, &str)>) -> Result<Self, String> {
         let edit = HostChange { old, alias, password };
@@ -225,11 +231,18 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
     path.canonicalize().map_err(|err| format!("{}: {err}", path.display()))
 }
 
-/// An entry's title and user name.
+/// An entry's identity and lookup fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEntry {
+    id: EntryId,
     pub title: String,
     pub username: String,
+}
+
+impl StoredEntry {
+    fn new(entry: &EntryRef<'_>, title: String) -> Self {
+        Self { id: entry.id(), title, username: entry.get_username().unwrap_or_default().into() }
+    }
 }
 
 /// Group paths and entry names for the unlocked UI. Keep these in memory only.
@@ -252,10 +265,7 @@ impl Contents {
             }
             let entries = group
                 .entries()
-                .filter_map(|entry| {
-                    let title = entry.get_title()?.to_string();
-                    Some(StoredEntry { title, username: entry.get_username().unwrap_or_default().to_string() })
-                })
+                .filter_map(|entry| Some(StoredEntry::new(&entry, entry.get_title()?.into())))
                 .collect();
             let children: Vec<(GroupId, Vec<String>)> = group
                 .groups()
@@ -281,11 +291,7 @@ impl Contents {
 /// `alias`, either with an empty user name or `user`. A password saved for another user is never
 /// used.
 pub fn find_entry<'a>(entries: &'a [StoredEntry], alias: &str, user: &str) -> Option<&'a StoredEntry> {
-    entry_index(entries, alias, user).map(|index| &entries[index])
-}
-
-fn entry_index(entries: &[StoredEntry], alias: &str, user: &str) -> Option<usize> {
-    let by_title = |title: &str| entries.iter().position(|entry| entry.title == title && (entry.username.is_empty() || entry.username == user));
+    let by_title = |title: &str| entries.iter().find(|entry| entry.title == title && (entry.username.is_empty() || entry.username == user));
     by_title(&format!("{user}@{alias}")).or_else(|| by_title(alias))
 }
 
@@ -293,17 +299,10 @@ fn entry_index(entries: &[StoredEntry], alias: &str, user: &str) -> Option<usize
 pub fn password(database: &Database, config: &StoreConfig, alias: &str, user: &str) -> Option<(String, Zeroizing<String>)> {
     let group = find_group(database, &config.group)?;
     let group = database.group(group)?;
-    let entries: Vec<_> = group.entries().collect();
-    let names: Vec<StoredEntry> = entries
-        .iter()
-        .map(|entry| StoredEntry {
-            title: entry.get_title().unwrap_or_default().to_string(),
-            username: entry.get_username().unwrap_or_default().to_string(),
-        })
-        .collect();
-    let index = entry_index(&names, alias, user)?;
-    let password = entries[index].get_password()?;
-    Some((names[index].title.clone(), Zeroizing::new(password.to_string())))
+    let names: Vec<_> = group.entries().map(|entry| StoredEntry::new(&entry, entry.get_title().unwrap_or_default().into())).collect();
+    let found = find_entry(&names, alias, user)?;
+    let entry = database.entry(found.id)?;
+    Some((found.title.clone(), Zeroizing::new(entry.get_password()?.to_string())))
 }
 
 /// The group at `path`, names compared exactly (KeePass allows `SSH` next to `ssh`).
@@ -514,7 +513,6 @@ impl HostChange<'_> {
         let group = database.group(group_id).ok_or("group vanished")?;
         let mut renamed = Vec::new();
         let mut names = Vec::new();
-        let mut ids = Vec::new();
         for entry in group.entries() {
             let title = entry.get_title().unwrap_or_default();
             let title = match self.renamed(title) {
@@ -524,19 +522,18 @@ impl HostChange<'_> {
                 }
                 None => title.to_owned(),
             };
-            ids.push(entry.id());
-            names.push(StoredEntry { title, username: entry.get_username().unwrap_or_default().into() });
+            names.push(StoredEntry::new(&entry, title));
         }
         // A concurrent writer may already have applied this exact change.
         // Do not add a duplicate history item, backup, or refresh event.
         if renamed.is_empty() {
             let mut title = None;
             if let Some((user, requested)) = self.password
-                && let Some(index) = entry_index(&names, self.alias, user)
-                && database.entry(ids[index]).is_some_and(|entry| entry.get_password() == Some(requested))
-                && names[index].username == user
+                && let Some(found) = find_entry(&names, self.alias, user)
+                && database.entry(found.id).is_some_and(|entry| entry.get_password() == Some(requested))
+                && found.username == user
             {
-                title = Some(names[index].title.clone());
+                title = Some(found.title.clone());
             }
             if self.password.is_none() || title.is_some() {
                 let updated = Decrypted::from_database(database, &opened.key, path.clone(), Some(update), original);
@@ -547,9 +544,8 @@ impl HostChange<'_> {
         let mut target = None;
         let mut saved_title = None;
         if let Some((user, password)) = self.password {
-            if let Some(index) = entry_index(&names, self.alias, user) {
-                let found = &names[index];
-                let id = ids[index];
+            if let Some(found) = find_entry(&names, self.alias, user) {
+                let id = found.id;
                 let mut entry = database.entry_mut(id).ok_or("entry vanished")?;
                 entry.edit_tracking(|entry| {
                     if entry.get_title() != Some(&found.title) {
@@ -632,7 +628,7 @@ mod tests {
     use super::*;
 
     fn entry(title: &str, username: &str) -> StoredEntry {
-        StoredEntry { title: title.into(), username: username.into() }
+        StoredEntry { id: EntryId::new(), title: title.into(), username: username.into() }
     }
 
     #[test]
@@ -830,6 +826,9 @@ mod tests {
         // another user on the same alias gets its own entry
         let (third, stale) = save("root", "third", &cached);
         assert_eq!(third.as_deref(), Some("root@nas"));
+        assert_eq!(stale.host_entry(&config, "nas", "admin").unwrap().get_password(), Some("second"));
+        assert_eq!(stale.host_entry(&config, "nas", "root").unwrap().get_password(), Some("third"));
+        assert!(stale.host_entry(&config, "nas", "guest").is_none());
         assert_eq!(std::fs::read_dir(&backups.dir).unwrap().count(), 3);
 
         let opened = Database::open(&mut File::open(&path).unwrap(), key.database_key()).unwrap();
