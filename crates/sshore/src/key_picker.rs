@@ -118,7 +118,10 @@ impl Picker {
             Popup::close_id(ui.ctx(), popup_id);
             return (field, None);
         }
-        let explicit = field.gained_focus() || action.is_some() || shortcut || up || down;
+        // Pressing an embedded button also focuses the text edit. Wait for the
+        // click to distinguish the field from its buttons, but open on Tab.
+        let focus = field.gained_focus() && !field.is_pointer_button_down_on();
+        let explicit = focus || field.clicked() || action.is_some() || shortcut || up || down;
         if !open && !explicit && !field.changed() {
             return (field, None);
         }
@@ -365,6 +368,38 @@ fn keyboard_completion_toggles_private_paths_and_closes_for_a_public_path() {
     assert!(frame(true, press(Key::Space)).0);
     frame(true, press(Key::ArrowUp));
     assert_eq!(frame(true, press(Key::Enter)), (false, "third.pub".into()));
+}
+
+#[test]
+fn private_key_arrow_toggles_once_per_click() {
+    use egui::{Context, Event, PointerButton, RawInput};
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut picker = Picker::default();
+    let mut draft = String::new();
+    let mut frame = |events| {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 400.0))), events, ..Default::default() };
+        let mut field = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            field = picker.field(ui, &mut draft, "", false, || vec![PathBuf::from("first")]).0.rect;
+        });
+        output.textures_delta.clear();
+        (field, Popup::is_any_open(&ctx))
+    };
+    let (field, open) = frame(vec![]);
+    assert!(!open);
+    let arrow = field.right_center() - vec2(18.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    // A real click can span several frames. Focus on press must not toggle the list.
+    for before in [false, true, false] {
+        assert_eq!(frame(vec![Event::PointerMoved(arrow), button(arrow, true)]).1, before);
+        assert_eq!(frame(vec![]).1, before);
+        frame(vec![button(arrow, false)]);
+        assert_eq!(frame(vec![]).1, !before);
+    }
+    let row = field.center_bottom() + vec2(0.0, 25.0);
+    assert!(frame(vec![Event::PointerMoved(row), button(row, true), button(row, false)]).1);
+    assert_eq!(draft, "first");
 }
 
 #[test]
